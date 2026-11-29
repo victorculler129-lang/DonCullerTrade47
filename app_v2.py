@@ -4,12 +4,13 @@ from datetime import datetime, timezone
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADE47"; VERSION="V18.0 EXPERIMENTAL"
+APP="DONCULLER-TRADE47"; VERSION="V18.1 EXPERIMENTAL"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
 TF={"M1":60,"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":86400}
 MIN_RR=1.5
+CONDITIONAL_RR=1.20
 
 st.set_page_config(page_title=APP,page_icon="🦁",layout="centered",initial_sidebar_state="collapsed")
 st.markdown("""<style>
@@ -176,17 +177,29 @@ def plan(d):
         return out
 
     rr = room / risk
-    if not np.isfinite(rr) or rr < MIN_RR:
+    if not np.isfinite(rr) or rr < 1.00:
         out.update(lo=lo, hi=hi,
-                   state=f"SINAL {side} — plano bloqueado (RR estrutural {rr:.2f}; mínimo 1.50)",
-                   trigger="Não entrar. O obstáculo mais próximo não deixa espaço suficiente.",
+                   state=f"SINAL {side} — plano bloqueado (RR {rr:.2f}; abaixo de 1.00)",
+                   trigger="Não entrar: a recompensa potencial é inferior ao risco.",
+                   invalid=invalid)
+        return out
+
+    if rr < CONDITIONAL_RR:
+        out.update(lo=lo, hi=hi,
+                   state=f"SINAL {side} — plano fraco (RR {rr:.2f}; mínimo condicional 1.20)",
+                   trigger="Não entrar: RR abaixo de 1.20. Esperar nova estrutura ou novo ponto de entrada.",
                    invalid=invalid)
         return out
 
     # TP colocado no obstáculo real; nunca esticado para fabricar RR.
+    if rr < MIN_RR:
+        state = f"ZONA CONDICIONAL — RR {rr:.2f}; abaixo do alvo preferencial 1.50"
+        trigger = trigger + " RR condicional: risco maior; validar cuidadosamente em Demo."
+    else:
+        state = "ZONA PENDENTE — aguardar activação"
+
     out.update(lo=lo, hi=hi, entry=entry, sl=sl, tp=obstacle, rr=rr,
-               state="ZONA PENDENTE — aguardar activação",
-               trigger=trigger, invalid=invalid)
+               state=state, trigger=trigger, invalid=invalid)
     return out
 
 def comment_image(img,meta,p,model):
@@ -267,10 +280,13 @@ with right:
             st.write(f"**Take Profit técnico:** {f(p['tp'])}")
             st.write(f"**Risco/retorno calculado:** 1:{p['rr']:.2f}")
             st.write("**Activação:** "+p["trigger"]); st.write("**Invalidação:** "+p["invalid"])
-            st.warning("Zona pendente, não é ordem imediata. Revalida o preço antes de entrar; se a zona ficar para trás, cancela e analisa novamente.")
+            if p["rr"] < MIN_RR:
+                st.warning("PLANO CONDICIONAL: RR entre 1.20 e 1.49. Não é sinal de entrada imediata; testar em Demo e exigir activação e confirmação da vela.")
+            else:
+                st.warning("Zona pendente, não é ordem imediata. Revalida o preço antes de entrar; se a zona ficar para trás, cancela e analisa novamente.")
         else: st.info(p["trigger"] if p["state"].startswith("CENÁRIO EXPIRADO") else "Sem níveis operacionais válidos. Não entrar.")
         st.markdown("**Comentário visual**"); st.write(result["visual"])
         st.caption(f"Última vela fechada: {datetime.fromtimestamp(result['epoch'],timezone.utc):%Y-%m-%d %H:%M UTC} · idade {int(result['age'])} s.")
     else: st.caption("O relatório aparecerá aqui após a análise.")
 st.divider()
-st.markdown('<div class="small">V18 experimental baseada na V17.0. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. O SL considera estrutura e ATR; o TP respeita um RR mínimo planeado, mas nenhum método garante que o mercado o alcance. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
+st.markdown('<div class="small">V18.1 experimental baseada na V17.0. RR preferencial 1.50; RR 1.20–1.49 condicional; abaixo de 1.20 sem entrada. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. O SL considera estrutura e ATR; o TP respeita um RR mínimo planeado, mas nenhum método garante que o mercado o alcance. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
