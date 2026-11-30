@@ -4,15 +4,14 @@ from datetime import datetime, timezone
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADE47"; VERSION="V18.1 EXPERIMENTAL"
+APP="DONCULLER-TRADE47"; VERSION="V17.0 REBUILT"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
 TF={"M1":60,"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":86400}
 MIN_RR=1.5
-CONDITIONAL_RR=1.20
 
-st.set_page_config(page_title=APP,page_icon="🦁",layout="centered",initial_sidebar_state="collapsed")
+st.set_page_config(page_title=APP,page_icon="🦁",layout="wide")
 st.markdown("""<style>
 .stApp{background:#071321;color:#edf4fb} section[data-testid="stSidebar"]{background:#0b1b2d}
 .hero,.box{background:#0d2033;border:1px solid #24445e;border-radius:14px;padding:18px}
@@ -78,12 +77,7 @@ def indicators(d):
     d["ema20"]=c.ewm(span=20,adjust=False).mean(); d["ema50"]=c.ewm(span=50,adjust=False).mean()
     delta=c.diff(); g=delta.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
     loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
-    rs = g / loss.replace(0, np.nan)
-    d["rsi"] = 100 - 100 / (1 + rs)
-    d.loc[(loss == 0) & (g > 0), "rsi"] = 100.0
-    d.loc[(g == 0) & (loss > 0), "rsi"] = 0.0
-    d.loc[(g == 0) & (loss == 0), "rsi"] = 50.0
-    d["rsi"] = d["rsi"].fillna(50.0)
+    d["rsi"]=(100-100/(1+g/loss.replace(0,np.nan))).fillna(50)
     d["macd"]=c.ewm(span=12,adjust=False).mean()-c.ewm(span=26,adjust=False).mean()
     d["macds"]=d.macd.ewm(span=9,adjust=False).mean()
     prev=c.shift(1); tr=pd.concat([h-l,(h-prev).abs(),(l-prev).abs()],axis=1).max(axis=1)
@@ -95,111 +89,65 @@ def indicators(d):
     return d
 
 def plan(d):
-    a, b = d.iloc[-1], d.iloc[-2]
-    p, atr = float(a.close), float(a.atr)
-    if not np.isfinite(atr) or atr <= 0:
-        raise RuntimeError("ATR inválido.")
-
-    # Pontuação direccional original da V17.0 preservada.
-    buy = sell = 0
-    br, sr = [], []
-    if a.ema20 > a.ema50 and p > a.ema20:
-        buy += 2; br.append("EMA20/50 alinhadas para alta")
-    if a.ema20 < a.ema50 and p < a.ema20:
-        sell += 2; sr.append("EMA20/50 alinhadas para baixa")
-    if a.macd > a.macds:
-        buy += 1; br.append("MACD positivo")
-    elif a.macd < a.macds:
-        sell += 1; sr.append("MACD negativo")
-    if 50 < a.rsi < 68:
-        buy += 1; br.append(f"RSI {a.rsi:.1f}")
-    elif 32 < a.rsi < 50:
-        sell += 1; sr.append(f"RSI {a.rsi:.1f}")
-    if a.close > a.open and a.close > b.close:
-        buy += 1; br.append("vela fechada compradora")
-    elif a.close < a.open and a.close < b.close:
-        sell += 1; sr.append("vela fechada vendedora")
-
-    side = ("BUY" if buy >= 3 and buy - sell >= 2 else
-            "SELL" if sell >= 3 and sell - buy >= 2 else "AGUARDAR")
-    out = dict(side=side, buy=buy, sell=sell, price=p, atr=atr,
-               rsi=float(a.rsi), ema20=float(a.ema20), ema50=float(a.ema50),
-               macd=float(a.macd), macds=float(a.macds), br=br, sr=sr,
-               lo=None, hi=None, entry=None, sl=None, tp=None, rr=None,
-               state="Sem operação validada", trigger="—", invalid="—")
-    if side == "AGUARDAR":
-        return out
-
-    recent = d.iloc[-100:]
-    lows = recent.loc[recent.fl, "low"].astype(float)
-    highs = recent.loc[recent.fh, "high"].astype(float)
-    half = max(.12 * atr, abs(p) * .00002)
-
-    if side == "BUY":
-        anchor = min(p, float(a.ema20))
-        lo, hi = anchor - half, anchor + half
-        entry = (lo + hi) / 2
-        supports = lows[lows < lo]
-        structural = float(supports.max()) if len(supports) else float(recent.low.tail(20).min())
-        sl = structural - .25 * atr
-        risk = entry - sl
-        obstacles = highs[highs > entry]
-        obstacle = float(obstacles.min()) if len(obstacles) else float("nan")
-        trigger = f"Esperar recuo à zona {lo:.5f}–{hi:.5f} e fecho de vela novamente comprador."
-        invalid = f"Fecho abaixo de {sl:.5f} ou quebra do apoio estrutural."
-        valid = sl < lo < hi
-        room = obstacle - entry if np.isfinite(obstacle) else float("nan")
+    """Motor direccional V17 preservado; risco/alvos calculados separadamente."""
+    a,b=d.iloc[-1],d.iloc[-2]; price=float(a.close); atr=float(a.atr)
+    if not np.isfinite(atr) or atr<=0: raise RuntimeError("ATR inválido.")
+    buy=sell=0; br=[]; sr=[]
+    if a.ema20>a.ema50 and price>a.ema20: buy+=2; br.append("EMA20/50 alinhadas para alta")
+    if a.ema20<a.ema50 and price<a.ema20: sell+=2; sr.append("EMA20/50 alinhadas para baixa")
+    if a.macd>a.macds: buy+=1; br.append("MACD positivo")
+    elif a.macd<a.macds: sell+=1; sr.append("MACD negativo")
+    if 50<a.rsi<68: buy+=1; br.append(f"RSI {a.rsi:.1f}")
+    elif 32<a.rsi<50: sell+=1; sr.append(f"RSI {a.rsi:.1f}")
+    if a.close>a.open and a.close>b.close: buy+=1; br.append("vela fechada compradora")
+    elif a.close<a.open and a.close<b.close: sell+=1; sr.append("vela fechada vendedora")
+    side="BUY" if buy>=3 and buy-sell>=2 else "SELL" if sell>=3 and sell-buy>=2 else "AGUARDAR"
+    out=dict(side=side,buy=buy,sell=sell,price=price,atr=atr,rsi=float(a.rsi),ema20=float(a.ema20),ema50=float(a.ema50),
+             macd=float(a.macd),macds=float(a.macds),br=br,sr=sr,lo=None,hi=None,entry=None,sl=None,tp=None,tp1=None,tp2=None,
+             rr=None,rr1=None,rr2=None,obstacle=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
+    if side=="AGUARDAR": return out
+    recent=d.iloc[-100:]; lows=recent.loc[recent.fl,"low"].tail(8); highs=recent.loc[recent.fh,"high"].tail(8)
+    swinglo=float(lows.min()) if len(lows) else float(recent.low.tail(20).min())
+    swinghi=float(highs.max()) if len(highs) else float(recent.high.tail(20).max())
+    half=max(.12*atr,abs(price)*.00002)
+    if side=="BUY":
+        anchor=min(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
+        sl=min(swinglo-.25*atr,lo-.8*atr); entry=(lo+hi)/2; risk=entry-sl
+        tp1=entry+MIN_RR*risk
+        structural=sorted(set(float(x) for x in highs if float(x)>tp1))
+        tp2=structural[0] if structural else None
+        obstacle_candidates=sorted(set(float(x) for x in highs if entry<float(x)<tp1))
+        obstacle=obstacle_candidates[0] if obstacle_candidates else None
+        rr2=(tp2-entry)/risk if tp2 is not None else None
+        trigger=f"Esperar recuo à zona {lo:.5f}–{hi:.5f} e fecho de vela novamente comprador."
+        invalid=f"Fecho abaixo de {sl:.5f} ou quebra do fundo estrutural."
+        valid=sl<lo<hi<tp1
+        rr1=(tp1-entry)/risk
     else:
-        anchor = max(p, float(a.ema20))
-        lo, hi = anchor - half, anchor + half
-        entry = (lo + hi) / 2
-        resistances = highs[highs > hi]
-        structural = float(resistances.min()) if len(resistances) else float(recent.high.tail(20).max())
-        sl = structural + .25 * atr
-        risk = sl - entry
-        obstacles = lows[lows < entry]
-        obstacle = float(obstacles.max()) if len(obstacles) else float("nan")
-        trigger = f"Esperar subida à zona {lo:.5f}–{hi:.5f} e fecho de vela novamente vendedora."
-        invalid = f"Fecho acima de {sl:.5f} ou quebra do topo estrutural."
-        valid = lo < hi < sl
-        room = entry - obstacle if np.isfinite(obstacle) else float("nan")
-
-    if min(abs(p - lo), abs(p - hi)) > 1.25 * atr:
-        out.update(state="CENÁRIO EXPIRADO — não entrar; actualizar análise",
-                   trigger="Preço afastado da zona planeada. Esperar nova configuração.")
+        anchor=max(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
+        sl=max(swinghi+.25*atr,hi+.8*atr); entry=(lo+hi)/2; risk=sl-entry
+        tp1=entry-MIN_RR*risk
+        structural=sorted((float(x) for x in lows if float(x)<tp1),reverse=True)
+        tp2=structural[0] if structural else None
+        obstacle_candidates=sorted((float(x) for x in lows if tp1<float(x)<entry),reverse=True)
+        obstacle=obstacle_candidates[0] if obstacle_candidates else None
+        rr2=(entry-tp2)/risk if tp2 is not None else None
+        trigger=f"Esperar subida à zona {lo:.5f}–{hi:.5f} e fecho de vela novamente vendedora."
+        invalid=f"Fecho acima de {sl:.5f} ou quebra do topo estrutural."
+        valid=tp1<lo<hi<sl
+        rr1=(entry-tp1)/risk
+    if min(abs(price-lo),abs(price-hi))>1.25*atr:
+        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+                   state="CENÁRIO EXPIRADO — não entrar; actualizar análise",trigger="Preço afastado da zona planeada. Esperar nova configuração.",
+                   invalid=invalid,plan_quality="Expirado")
         return out
-
-    if (not valid or not np.isfinite([entry, sl, risk, obstacle, room]).all()
-            or risk <= 0 or room <= 0):
-        out.update(state=f"SINAL {side} — plano estrutural indisponível",
-                   trigger="Não entrar: não foi identificado espaço estrutural positivo e fiável.",
-                   invalid=invalid)
+    if not valid or not np.isfinite([entry,sl,tp1,rr1]).all() or risk<=0:
+        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+                   state="Direcção identificada; plano sem níveis válidos",trigger=trigger,invalid=invalid,plan_quality="Rever níveis")
         return out
-
-    rr = room / risk
-    if not np.isfinite(rr) or rr < 1.00:
-        out.update(lo=lo, hi=hi,
-                   state=f"SINAL {side} — plano bloqueado (RR {rr:.2f}; abaixo de 1.00)",
-                   trigger="Não entrar: a recompensa potencial é inferior ao risco.",
-                   invalid=invalid)
-        return out
-
-    if rr < CONDITIONAL_RR:
-        out.update(lo=lo, hi=hi,
-                   state=f"SINAL {side} — plano fraco (RR {rr:.2f}; mínimo condicional 1.20)",
-                   trigger="Não entrar: RR abaixo de 1.20. Esperar nova estrutura ou novo ponto de entrada.",
-                   invalid=invalid)
-        return out
-
-    # TP colocado no obstáculo real; nunca esticado para fabricar RR.
-    if rr < MIN_RR:
-        state = f"ZONA CONDICIONAL — RR {rr:.2f}; abaixo do alvo preferencial 1.50"
-        trigger = trigger + " RR condicional: risco maior; validar cuidadosamente em Demo."
-    else:
-        state = "ZONA PENDENTE — aguardar activação"
-
-    out.update(lo=lo, hi=hi, entry=entry, sl=sl, tp=obstacle, rr=rr,
-               state=state, trigger=trigger, invalid=invalid)
+    quality="Plano com obstáculo intermédio" if obstacle is not None else "Plano técnico disponível"
+    out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+               state="ZONA PENDENTE — aguardar activação",trigger=trigger,invalid=invalid,plan_quality=quality)
     return out
 
 def comment_image(img,meta,p,model):
@@ -241,7 +189,7 @@ except Exception as e:
 left,right=st.columns([1.05,.95],gap="large")
 with left:
     st.subheader("Screenshot")
-    upload=st.file_uploader("Carrega o gráfico",type=["png","jpg","jpeg","webp"],key="v18_upload")
+    upload=st.file_uploader("Carrega o gráfico",type=["png","jpg","jpeg","webp"],key="v17_upload")
     img=None
     if upload:
         try:
@@ -250,7 +198,7 @@ with left:
     st.warning("O activo e timeframe escolhidos têm de corresponder exactamente ao screenshot. Activos de outro broker podem ter preços diferentes.")
     run=st.button("🦁 ANALISAR COM DADOS DERIV",use_container_width=True)
 with right:
-    st.subheader("Resultado V18")
+    st.subheader("Resultado V17")
     if run:
         if img is None: st.warning("Carrega primeiro o screenshot.")
         else:
@@ -260,10 +208,10 @@ with right:
                     d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d)
                     meta={"platform":platform,"display":chosen,"tf":tf}
                     visual=comment_image(img,meta,p,model.strip())
-                    st.session_state["v18"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual}
+                    st.session_state["v17"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual}
             except Exception as e:
-                st.session_state.pop("v18",None); st.error(str(e))
-    result=st.session_state.get("v18")
+                st.session_state.pop("v17",None); st.error(str(e))
+    result=st.session_state.get("v17")
     if result:
         p=result["p"]; cls={"BUY":"buy","SELL":"sell","AGUARDAR":"wait"}[p["side"]]
         st.markdown(f'<div class="box"><div class="{cls}">{p["side"]}</div><b>{result["meta"]["display"]} · {tf}</b><br><span class="small">Deriv OHLC · {result["sym"]}</span></div>',unsafe_allow_html=True)
@@ -277,16 +225,21 @@ with right:
         if p["entry"] is not None:
             st.success(f"**Zona de entrada:** {f(p['lo'])} – {f(p['hi'])}\n\n**Entrada de referência:** {f(p['entry'])}")
             st.write(f"**Stop Loss estrutural:** {f(p['sl'])}")
-            st.write(f"**Take Profit técnico:** {f(p['tp'])}")
-            st.write(f"**Risco/retorno calculado:** 1:{p['rr']:.2f}")
-            st.write("**Activação:** "+p["trigger"]); st.write("**Invalidação:** "+p["invalid"])
-            if p["rr"] < MIN_RR:
-                st.warning("PLANO CONDICIONAL: RR entre 1.20 e 1.49. Não é sinal de entrada imediata; testar em Demo e exigir activação e confirmação da vela.")
+            st.write(f"**TP1 (projecção 1:{p['rr1']:.2f}):** {f(p['tp1'])}")
+            if p["obstacle"] is not None:
+                st.warning(f"Obstáculo estrutural antes do TP1: {f(p['obstacle'])}. Pode travar ou inverter o movimento.")
             else:
-                st.warning("Zona pendente, não é ordem imediata. Revalida o preço antes de entrar; se a zona ficar para trás, cancela e analisa novamente.")
+                st.write("**Obstáculo estrutural antes do TP1:** não detectado nos fractais recentes.")
+            if p["tp2"] is not None:
+                st.write(f"**TP2 (apenas após rompimento confirmado do TP1):** {f(p['tp2'])} · RR 1:{p['rr2']:.2f}")
+            else:
+                st.write("**TP2:** sem próximo nível estrutural confirmado; não projectado.")
+            st.write(f"**Qualidade do plano:** {p['plan_quality']}")
+            st.write("**Activação:** "+p["trigger"]); st.write("**Invalidação:** "+p["invalid"])
+            st.warning("Zona pendente, não é ordem imediata. Revalida o preço antes de entrar; se a zona ficar para trás, cancela e analisa novamente.")
         else: st.info(p["trigger"] if p["state"].startswith("CENÁRIO EXPIRADO") else "Sem níveis operacionais válidos. Não entrar.")
         st.markdown("**Comentário visual**"); st.write(result["visual"])
         st.caption(f"Última vela fechada: {datetime.fromtimestamp(result['epoch'],timezone.utc):%Y-%m-%d %H:%M UTC} · idade {int(result['age'])} s.")
     else: st.caption("O relatório aparecerá aqui após a análise.")
 st.divider()
-st.markdown('<div class="small">V18.1 experimental baseada na V17.0. RR preferencial 1.50; RR 1.20–1.49 condicional; abaixo de 1.20 sem entrada. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. O SL considera estrutura e ATR; o TP respeita um RR mínimo planeado, mas nenhum método garante que o mercado o alcance. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
+st.markdown('<div class="small">V17 reconstruída separa direcção do sinal e qualidade do plano. TP1 é projecção matemática de 1:1,50; TP2 depende de fractal estrutural válido. Não guarda histórico. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. O SL considera estrutura e ATR; o TP respeita um RR mínimo planeado, mas nenhum método garante que o mercado o alcance. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
