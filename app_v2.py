@@ -1,10 +1,11 @@
 import os, json, time, re, base64
 from io import BytesIO
 from datetime import datetime, timezone
+from html import escape
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADE47"; VERSION="V17.0 REBUILT"
+APP="DONCULLER-TRADE47"; VERSION="V18.0 VISUAL"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
@@ -13,11 +14,26 @@ MIN_RR=1.5
 
 st.set_page_config(page_title=APP,page_icon="🦁",layout="wide")
 st.markdown("""<style>
-.stApp{background:#071321;color:#edf4fb} section[data-testid="stSidebar"]{background:#0b1b2d}
-.hero,.box{background:#0d2033;border:1px solid #24445e;border-radius:14px;padding:18px}
-.buy{color:#25d887;font-size:30px;font-weight:800}.sell{color:#ff6874;font-size:30px;font-weight:800}
-.wait{color:#ffc857;font-size:30px;font-weight:800}.small{color:#9fb3c8;font-size:13px}
-div.stButton>button{background:#16865f;color:white;font-weight:700;min-height:46px}
+.stApp{background:#070b1b;color:#f4f6fb}
+section[data-testid="stSidebar"]{background:#0b1b2d}
+.hero{background:linear-gradient(110deg,#080b20,#10102d 55%,#080b20);border:1px solid #6d28d9;border-radius:18px;padding:22px 18px;text-align:center;box-shadow:0 0 24px #7c3aed55;margin-bottom:18px}
+.brand{font-size:clamp(30px,5vw,48px);font-weight:900;color:#fff;text-shadow:3px 4px 0 #050505,0 0 14px #8b5cf6;letter-spacing:.5px;margin:0}
+.tagline{font-size:14px;font-weight:800;color:#fff;text-shadow:2px 2px 2px #000;letter-spacing:1.4px;margin-top:3px}
+.ai-accent{color:#c084fc}
+.result-card{background:linear-gradient(145deg,#0a1329,#11102c);border:1px solid #8b5cf6;border-radius:16px;padding:18px;min-height:340px;box-shadow:0 0 18px #7c3aed33}
+.card-title{font-size:19px;font-weight:900;color:#fff;text-shadow:2px 2px 2px #000;text-align:center;border-bottom:1px solid #55418a;padding-bottom:12px;margin-bottom:14px;letter-spacing:.5px}
+.signal-row{display:flex;align-items:center;justify-content:space-between;padding:12px 10px;border:1px solid #303a61;border-radius:11px;margin:9px 0;background:#080f22;font-size:20px;font-weight:900}
+.signal-buy{color:#25d887}.signal-sell{color:#ff6874}.signal-wait{color:#ffc857}
+.final-signal{margin-top:14px;border:1px solid #8b5cf6;border-radius:12px;background:linear-gradient(100deg,#24105b,#11152e);padding:13px;text-align:center;font-size:25px;font-weight:950;color:#fff;text-shadow:2px 2px 2px #000}
+.final-buy{color:#25d887}.final-sell{color:#ff6874}.final-wait{color:#ffc857}
+.plan-status{background:#21154a;border:1px solid #8b5cf6;border-radius:10px;padding:10px;text-align:center;color:#e9d5ff;font-weight:800;margin-bottom:13px}
+.level{display:flex;justify-content:space-between;gap:12px;padding:11px 4px;border-bottom:1px solid #293451;font-size:16px}
+.level b{color:#fff}.level span{font-weight:800;text-align:right;overflow-wrap:anywhere}
+.entry-value{color:#67e8f9}.sl-value{color:#ff6874}.tp-value{color:#25d887}
+.zone{background:#17133a;border:1px solid #6d28d9;border-radius:10px;padding:12px;margin-top:13px;color:#eee;text-align:center;font-weight:750}
+.small{color:#9fb3c8;font-size:13px}
+div.stButton>button{background:#6d28d9;color:white;border:1px solid #a78bfa;font-weight:800;min-height:46px}
+div.stButton>button:hover{background:#7c3aed;color:white;border-color:#c4b5fd}
 </style>""",unsafe_allow_html=True)
 
 def deriv(payload,timeout=20):
@@ -45,7 +61,7 @@ def symbols():
     if not isinstance(x,list) or not x: raise RuntimeError("A Deriv não devolveu instrumentos.")
     return x
 
-def txt(x): return re.sub(r"\\s+"," ",str(x or "")).strip()
+def txt(x): return re.sub(r"\s+"," ",str(x or "")).strip()
 def category(x):
     z=" ".join(txt(x.get(k)) for k in ("market_display_name","market","submarket_display_name","submarket","display_name")).lower()
     if "forex" in z: return "Forex"
@@ -166,7 +182,7 @@ def comment_image(img,meta,p,model):
 
 def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 
-st.markdown(f'<div class="hero"><div class="small">{VERSION} · GESTÃO DE ENTRADA, SL E TP</div><h1>🦁 {APP}</h1><span class="small">Instrumentos listados dinamicamente pela Deriv</span></div>',unsafe_allow_html=True)
+st.markdown(f'<div class="hero"><h1 class="brand">🦁 DonCullerTrade47</h1><div class="tagline">IA Trading Chart Analyzer</div><div class="small ai-accent">{VERSION} · ANÁLISE TÉCNICA</div></div>',unsafe_allow_html=True)
 try:
     with st.sidebar:
         st.subheader("Configuração")
@@ -186,60 +202,73 @@ try:
 except Exception as e:
     st.error(f"Não foi possível obter os instrumentos Deriv: {e}"); st.stop()
 
-left,right=st.columns([1.05,.95],gap="large")
-with left:
-    st.subheader("Screenshot")
-    upload=st.file_uploader("Carrega o gráfico",type=["png","jpg","jpeg","webp"],key="v17_upload")
-    img=None
-    if upload:
+st.subheader("Gráfico para análise")
+upload=st.file_uploader("Carrega o screenshot do gráfico",type=["png","jpg","jpeg","webp"],key="v17_upload")
+img=None
+if upload:
+    try:
+        img=Image.open(upload); img.load()
+        with st.expander("Pré-visualizar screenshot",expanded=False): st.image(img,caption="Imagem recebida",use_container_width=True)
+    except (UnidentifiedImageError,OSError): st.error("Imagem inválida.")
+st.warning("O activo e timeframe escolhidos têm de corresponder exactamente ao screenshot. Activos de outro broker podem ter preços diferentes.")
+run=st.button("🦁 ANALISAR GRÁFICO",use_container_width=True)
+if run:
+    if img is None: st.warning("Carrega primeiro o screenshot.")
+    else:
         try:
-            img=Image.open(upload); img.load(); st.image(img,caption="Imagem recebida",use_container_width=True)
-        except (UnidentifiedImageError,OSError): st.error("Imagem inválida.")
-    st.warning("O activo e timeframe escolhidos têm de corresponder exactamente ao screenshot. Activos de outro broker podem ter preços diferentes.")
-    run=st.button("🦁 ANALISAR COM DADOS DERIV",use_container_width=True)
-with right:
-    st.subheader("Resultado V17")
-    if run:
-        if img is None: st.warning("Carrega primeiro o screenshot.")
-        else:
-            try:
-                sym=item.get("underlying_symbol") or item.get("symbol")
-                with st.spinner("A obter velas fechadas e a validar os níveis..."):
-                    d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d)
-                    meta={"platform":platform,"display":chosen,"tf":tf}
-                    visual=comment_image(img,meta,p,model.strip())
-                    st.session_state["v17"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual}
-            except Exception as e:
-                st.session_state.pop("v17",None); st.error(str(e))
-    result=st.session_state.get("v17")
-    if result:
-        p=result["p"]; cls={"BUY":"buy","SELL":"sell","AGUARDAR":"wait"}[p["side"]]
-        st.markdown(f'<div class="box"><div class="{cls}">{p["side"]}</div><b>{result["meta"]["display"]} · {tf}</b><br><span class="small">Deriv OHLC · {result["sym"]}</span></div>',unsafe_allow_html=True)
-        st.caption(f"Força técnica: BUY {p['buy']} · SELL {p['sell']} — não é probabilidade de vitória.")
+            sym=item.get("underlying_symbol") or item.get("symbol")
+            with st.spinner("A obter velas fechadas e a validar os níveis..."):
+                d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d)
+                meta={"platform":platform,"display":chosen,"tf":tf}
+                visual=comment_image(img,meta,p,model.strip())
+                st.session_state["v17"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual}
+        except Exception as e:
+            st.session_state.pop("v17",None); st.error(str(e))
+
+result=st.session_state.get("v17")
+if result:
+    p=result["p"]
+    final_class={"BUY":"final-buy","SELL":"final-sell","AGUARDAR":"final-wait"}[p["side"]]
+    buy_line=f'<div class="signal-row"><span class="signal-buy">▲ BUY</span><span class="signal-buy">{p["buy"]} pontos</span></div>'
+    sell_line=f'<div class="signal-row"><span class="signal-sell">▼ SELL</span><span class="signal-sell">{p["sell"]} pontos</span></div>'
+    wait_line='<div class="signal-row"><span class="signal-wait">Ⅱ AGUARDAR</span><span class="signal-wait">Sem direcção validada</span></div>'
+    if p["entry"] is None:
+        levels='<div class="plan-status">SEM ENTRADA OPERACIONAL</div><p>Não existem níveis válidos para apresentar neste momento.</p>'
+    else:
+        entry_status="EXPIRADO — não entrar" if p["plan_quality"]=="Expirado" else ("PENDENTE — aguardar activação" if "PENDENTE" in p["state"] else p["plan_quality"])
+        levels=f'''<div class="plan-status">{escape(entry_status)}</div>
+        <div class="level"><b>Entrada de referência</b><span class="entry-value">{f(p['entry'])}</span></div>
+        <div class="level"><b>Stop Loss (SL)</b><span class="sl-value">{f(p['sl'])}</span></div>
+        <div class="level"><b>Take Profit 1 (TP1)</b><span class="tp-value">{f(p['tp1'])}</span></div>'''
+        if p["tp2"] is not None: levels+=f'<div class="level"><b>Take Profit 2 (TP2)</b><span class="tp-value">{f(p["tp2"])}</span></div>'
+        else: levels+='<div class="level"><b>Take Profit 2 (TP2)</b><span>Não projectado</span></div>'
+        levels+=f'<div class="zone">ZONA DE ENTRADA<br>{f(p["lo"])} – {f(p["hi"])}</div>'
+    left,right=st.columns(2,gap="medium")
+    with left:
+        st.markdown(f'''<div class="result-card"><div class="card-title">RESULTADO DAS ANÁLISES</div>
+        {buy_line}{sell_line}{wait_line}
+        <div class="final-signal">DECISÃO FINAL<br><span class="{final_class}">{p["side"]}</span></div>
+        <p class="small" style="text-align:center;margin-top:12px">Força técnica: BUY {p["buy"]} · SELL {p["sell"]} — pontuação, não probabilidade.</p>
+        </div>''',unsafe_allow_html=True)
+    with right:
+        st.markdown(f'''<div class="result-card"><div class="card-title">ENTRADA · STOP LOSS · TAKE PROFIT</div>
+        {levels}</div>''',unsafe_allow_html=True)
+    with st.expander("Detalhes técnicos da análise",expanded=False):
+        st.write(f"**Activo:** {result['meta']['display']} · **Timeframe:** {tf} · **Fonte:** Deriv OHLC ({result['sym']})")
         st.write(f"**Último fecho confirmado:** {f(p['price'])}")
         st.write(f"**RSI:** {p['rsi']:.1f} | **EMA20:** {f(p['ema20'])} | **EMA50:** {f(p['ema50'])}")
         st.write(f"**MACD:** {f(p['macd'])} | **Sinal:** {f(p['macds'])} | **ATR:** {f(p['atr'])}")
         st.write("**Evidências BUY:** "+("; ".join(p["br"]) or "Sem confirmação."))
         st.write("**Evidências SELL:** "+("; ".join(p["sr"]) or "Sem confirmação."))
-        st.write(f"**Estado:** {p['state']}")
-        if p["entry"] is not None:
-            st.success(f"**Zona de entrada:** {f(p['lo'])} – {f(p['hi'])}\n\n**Entrada de referência:** {f(p['entry'])}")
-            st.write(f"**Stop Loss estrutural:** {f(p['sl'])}")
-            st.write(f"**TP1 (projecção 1:{p['rr1']:.2f}):** {f(p['tp1'])}")
-            if p["obstacle"] is not None:
-                st.warning(f"Obstáculo estrutural antes do TP1: {f(p['obstacle'])}. Pode travar ou inverter o movimento.")
-            else:
-                st.write("**Obstáculo estrutural antes do TP1:** não detectado nos fractais recentes.")
-            if p["tp2"] is not None:
-                st.write(f"**TP2 (apenas após rompimento confirmado do TP1):** {f(p['tp2'])} · RR 1:{p['rr2']:.2f}")
-            else:
-                st.write("**TP2:** sem próximo nível estrutural confirmado; não projectado.")
-            st.write(f"**Qualidade do plano:** {p['plan_quality']}")
-            st.write("**Activação:** "+p["trigger"]); st.write("**Invalidação:** "+p["invalid"])
-            st.warning("Zona pendente, não é ordem imediata. Revalida o preço antes de entrar; se a zona ficar para trás, cancela e analisa novamente.")
-        else: st.info(p["trigger"] if p["state"].startswith("CENÁRIO EXPIRADO") else "Sem níveis operacionais válidos. Não entrar.")
-        st.markdown("**Comentário visual**"); st.write(result["visual"])
+        st.write("**Activação:** "+p["trigger"])
+        st.write("**Invalidação:** "+p["invalid"])
+        if p["obstacle"] is not None: st.warning(f"Obstáculo estrutural antes do TP1: {f(p['obstacle'])}. Pode travar ou inverter o movimento.")
+        else: st.write("**Obstáculo estrutural antes do TP1:** não detectado nos fractais recentes.")
+        st.markdown("**Comentário visual**")
+        st.write(result["visual"])
         st.caption(f"Última vela fechada: {datetime.fromtimestamp(result['epoch'],timezone.utc):%Y-%m-%d %H:%M UTC} · idade {int(result['age'])} s.")
-    else: st.caption("O relatório aparecerá aqui após a análise.")
+else:
+    st.info("Depois de escolher o activo e o timeframe na barra lateral e carregar o screenshot, toca em ANALISAR GRÁFICO.")
+
 st.divider()
-st.markdown('<div class="small">V17 reconstruída separa direcção do sinal e qualidade do plano. TP1 é projecção matemática de 1:1,50; TP2 depende de fractal estrutural válido. Não guarda histórico. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. O SL considera estrutura e ATR; o TP respeita um RR mínimo planeado, mas nenhum método garante que o mercado o alcance. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
+st.markdown('<div class="small">DonCullerTrade47 separa direcção do sinal e qualidade do plano. TP1 é projecção matemática de 1:1,50; TP2 depende de fractal estrutural válido. Não guarda histórico. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. O SL considera estrutura e ATR; o TP respeita um RR mínimo planeado, mas nenhum método garante que o mercado o alcance. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
