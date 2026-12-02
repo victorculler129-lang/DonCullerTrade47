@@ -26,7 +26,7 @@ section[data-testid="stSidebar"]{background:#0b1b2d}
 .signal-buy{color:#25d887}.signal-sell{color:#ff6874}.signal-wait{color:#ffc857}
 .final-signal{margin-top:14px;border:1px solid #8b5cf6;border-radius:12px;background:linear-gradient(100deg,#24105b,#11152e);padding:13px;text-align:center;font-size:25px;font-weight:950;color:#fff;text-shadow:2px 2px 2px #000}
 .final-buy{color:#25d887}.final-sell{color:#ff6874}.final-wait{color:#ffc857}
-.plan-status{background:#21154a;border:1px solid #8b5cf6;border-radius:10px;padding:10px;text-align:center;color:#e9d5ff;font-weight:800;margin-bottom:13px}
+.order-type-box{background:linear-gradient(110deg,#24105b,#15112d);border:1px solid #8b5cf6;border-radius:11px;padding:12px;margin:0 0 10px;text-align:center;display:flex;flex-direction:column;gap:4px}.order-type-box span{font-size:12px;color:#c4b5fd;font-weight:900;letter-spacing:1px}.order-type-box strong{font-size:22px;color:#fff;font-weight:950}.order-type-box small{font-size:11px;color:#a5b4fc}.plan-status{background:#21154a;border:1px solid #8b5cf6;border-radius:10px;padding:10px;text-align:center;color:#e9d5ff;font-weight:800;margin-bottom:13px}
 .level{display:flex;justify-content:space-between;gap:12px;padding:11px 4px;border-bottom:1px solid #293451;font-size:16px}
 .level b{color:#fff}.level span{font-weight:800;text-align:right;overflow-wrap:anywhere}
 .entry-value{color:#67e8f9}.sl-value{color:#ff6874}.tp-value{color:#25d887}
@@ -120,7 +120,7 @@ def plan(d):
     side="BUY" if buy>=3 and buy-sell>=2 else "SELL" if sell>=3 and sell-buy>=2 else "AGUARDAR"
     out=dict(side=side,buy=buy,sell=sell,price=price,atr=atr,rsi=float(a.rsi),ema20=float(a.ema20),ema50=float(a.ema50),
              macd=float(a.macd),macds=float(a.macds),br=br,sr=sr,lo=None,hi=None,entry=None,sl=None,tp=None,tp1=None,tp2=None,
-             rr=None,rr1=None,rr2=None,obstacle=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
+             rr=None,rr1=None,rr2=None,obstacle=None,order_type=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
     if side=="AGUARDAR": return out
     recent=d.iloc[-100:]; lows=recent.loc[recent.fl,"low"].tail(8); highs=recent.loc[recent.fh,"high"].tail(8)
     swinglo=float(lows.min()) if len(lows) else float(recent.low.tail(20).min())
@@ -152,17 +152,23 @@ def plan(d):
         invalid=f"Fecho acima de {sl:.5f} ou quebra do topo estrutural."
         valid=tp1<lo<hi<sl
         rr1=(entry-tp1)/risk
+    # Classifica a ordem pela posição da entrada face ao último fecho confirmado.
+    # LIMIT = entrada melhor que o preço actual; STOP = entrada após rompimento.
+    if side == "BUY":
+        order_type = "BUY LIMIT" if entry < price else ("BUY STOP" if entry > price else "BUY — preço coincidente")
+    else:
+        order_type = "SELL LIMIT" if entry > price else ("SELL STOP" if entry < price else "SELL — preço coincidente")
     if min(abs(price-lo),abs(price-hi))>1.25*atr:
-        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,order_type=order_type,
                    state="CENÁRIO EXPIRADO — não entrar; actualizar análise",trigger="Preço afastado da zona planeada. Esperar nova configuração.",
                    invalid=invalid,plan_quality="Expirado")
         return out
     if not valid or not np.isfinite([entry,sl,tp1,rr1]).all() or risk<=0:
-        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,order_type=order_type,
                    state="Direcção identificada; plano sem níveis válidos",trigger=trigger,invalid=invalid,plan_quality="Rever níveis")
         return out
     quality="Plano com obstáculo intermédio" if obstacle is not None else "Plano técnico disponível"
-    out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+    out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,order_type=order_type,
                state="ZONA PENDENTE — aguardar activação",trigger=trigger,invalid=invalid,plan_quality=quality)
     return out
 
@@ -236,7 +242,9 @@ if result:
         levels='<div class="plan-status">SEM ENTRADA OPERACIONAL</div><p>Não existem níveis válidos para apresentar neste momento.</p>'
     else:
         entry_status="EXPIRADO — não entrar" if p["plan_quality"]=="Expirado" else ("PENDENTE — aguardar activação" if "PENDENTE" in p["state"] else p["plan_quality"])
+        order_label=escape(p.get("order_type") or "Indeterminado")
         levels=f'''<div class="plan-status">{escape(entry_status)}</div>
+        <div class="order-type-box"><span>TIPO DE ORDEM</span><strong>{order_label}</strong><small>Calculado face ao último fecho confirmado</small></div>
         <div class="level"><b>Entrada de referência</b><span class="entry-value">{f(p['entry'])}</span></div>
         <div class="level"><b>Stop Loss (SL)</b><span class="sl-value">{f(p['sl'])}</span></div>
         <div class="level"><b>Take Profit 1 (TP1)</b><span class="tp-value">{f(p['tp1'])}</span></div>'''
