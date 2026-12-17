@@ -175,7 +175,8 @@ def comment_image(img,meta,model):
     try:
         r=requests.post(OR_URL,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","HTTP-Referer":"https://doncullertrade47.onrender.com","X-Title":APP},json=payload,timeout=(20,90))
         r.raise_for_status(); c=r.json()["choices"][0]["message"]["content"]
-        return " ".join(x.get("text","") for x in c if isinstance(x,dict)) if isinstance(c,list) else str(c)
+        t=" ".join(x.get("text","") for x in c if isinstance(x,dict)) if isinstance(c,list) else ("" if c is None else str(c))
+        return t.strip() if t.strip() and t.strip().lower()!="none" else None
     except Exception: return None
 
 def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
@@ -184,20 +185,23 @@ def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 BT_FILL=10; BT_HOLD=48
 
 def fetch_hist(symbol,gran,total):
-    rows=[]; end="latest"
+    rows=[]; end="latest"; pages=0
     while len(rows)<total:
         msg=deriv({"ticks_history":symbol,"adjust_start_time":1,"count":5000,"end":end,"start":1,"style":"candles","granularity":gran,"req_id":12},timeout=30)
         c=msg.get("candles") or []
         if not c: break
-        rows=c+rows; end=int(min(x["epoch"] for x in c))-1
-        if len(c)<5000: break
+        new_end=int(min(x["epoch"] for x in c))-1
+        rows=c+rows
+        if end!="latest" and new_end>=end: break
+        end=new_end; pages+=1
+        if pages>=40: break
         time.sleep(.3)
     d=pd.DataFrame(rows)
     if d.empty: raise RuntimeError("A Deriv não devolveu velas.")
     for c in ("open","high","low","close","epoch"): d[c]=pd.to_numeric(d[c],errors="coerce")
     d=d.dropna().sort_values("epoch").drop_duplicates("epoch").reset_index(drop=True)
     ok=(d.high>=d[["open","close","low"]].max(axis=1))&(d.low<=d[["open","close","high"]].min(axis=1))
-    d=d[ok].iloc[:-1].reset_index(drop=True)
+    d=d[ok].iloc[:-1].tail(total).reset_index(drop=True)
     if len(d)<300: raise RuntimeError("Histórico insuficiente para backtest.")
     return d
 
