@@ -5,7 +5,7 @@ from html import escape
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADER47"; VERSION="V25"
+APP="DONCULLER-TRADER47"; VERSION="V26"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
@@ -53,7 +53,7 @@ div.stButton>button{background:linear-gradient(90deg,#1b6fe8,#2b9bff);color:#fff
 .foot{color:#6f819c;font-size:14px;text-align:center;line-height:1.6;margin:18px 6px}
 </style>""",unsafe_allow_html=True)
 
-# ---------------- motor (V18, sem alterações de lógica) ----------------
+# ---------------- motor Deriv ----------------
 def deriv(payload,timeout=20):
     ws=None
     try:
@@ -110,11 +110,13 @@ def add_v21(d):
     c,h,l=d.close,d.high,d.low
     up=h.diff(); dn=-l.diff()
     pdm=pd.Series(np.where((up>dn)&(up>0),up,0.0),index=d.index); mdm=pd.Series(np.where((dn>up)&(dn>0),dn,0.0),index=d.index)
-    pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/d.atr; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/d.atr
+    pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/d.atr
+    mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/d.atr
     dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
     d["adx"]=dx.ewm(alpha=1/14,adjust=False).mean().fillna(0)
     d["ema200"]=c.ewm(span=200,adjust=False).mean()
-    rg=h-l; d["jump5"]=(rg>3*rg.rolling(100,min_periods=20).median()).rolling(5,min_periods=1).max().fillna(0)
+    rg=h-l; med=rg.rolling(100,min_periods=20).median()
+    d["jump5"]=(rg>3*med).rolling(5,min_periods=1).max().fillna(0)
     return d
 
 def indicators(d):
@@ -145,9 +147,20 @@ def plan(d,force_side=None,v21=False):
     elif 32<a.rsi<50: sell+=1; sr.append(f"RSI {a.rsi:.1f}")
     if a.close>a.open and a.close>b.close: buy+=1; br.append("vela fechada compradora")
     elif a.close<a.open and a.close<b.close: sell+=1; sr.append("vela fechada vendedora")
+    # V26: filtros V21 penalizam a pontuação; não anulam automaticamente o sinal.
+    if v21:
+        if a.adx<20:
+            buy-=1; sell-=1
+            br.append("ADX fraco: confirmação reduzida"); sr.append("ADX fraco: confirmação reduzida")
+        if a.jump5>0:
+            buy-=1; sell-=1
+            br.append("movimento brusco recente: risco acrescido"); sr.append("movimento brusco recente: risco acrescido")
+        if price<a.ema200:
+            buy-=1; br.append("abaixo da EMA200: penalização BUY")
+        elif price>a.ema200:
+            sell-=1; sr.append("acima da EMA200: penalização SELL")
     side="BUY" if buy>=3 and buy-sell>=2 else "SELL" if sell>=3 and sell-buy>=2 else "AGUARDAR"
     if force_side: side=force_side
-    elif v21 and side!="AGUARDAR" and (a.adx<20 or a.jump5>0 or (side=="BUY" and price<a.ema200) or (side=="SELL" and price>a.ema200)): side="AGUARDAR"
     out=dict(side=side,buy=buy,sell=sell,price=price,atr=atr,rsi=float(a.rsi),ema20=float(a.ema20),ema50=float(a.ema50),
              macd=float(a.macd),macds=float(a.macds),br=br,sr=sr,lo=None,hi=None,entry=None,sl=None,tp=None,tp1=None,tp2=None,
              rr=None,rr1=None,rr2=None,obstacle=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
@@ -155,8 +168,7 @@ def plan(d,force_side=None,v21=False):
     recent=d.iloc[-100:]; lows=recent.loc[recent.fl,"low"].tail(8); highs=recent.loc[recent.fh,"high"].tail(8)
     low_src=lows if len(lows) else recent.low.tail(20)
     high_src=highs if len(highs) else recent.high.tail(20)
-    swinglo=float(low_src.min())
-    swinghi=float(high_src.max())
+    swinglo=float(low_src.min()); swinghi=float(high_src.max())
     half=max(.12*atr,abs(price)*.00002)
     if side=="BUY":
         anchor=min(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
@@ -209,7 +221,7 @@ def comment_image(img,meta,model):
 
 def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 
-# ---------------- backtest (sem lookahead) ----------------
+# ---------------- backtest ----------------
 BT_FILL=10; BT_HOLD=48
 
 def fetch_hist(symbol,gran,total):
@@ -250,25 +262,46 @@ def indicators_fast(d):
     return add_v21(d)
 
 def simulate(d,i,p,spread):
-    side,entry,sl,tp=p["side"],p["entry"],p["sl"],p["tp1"]
-    risk=abs(entry-sl); cost=spread/risk; n=len(d); sg=1 if side=="BUY" else -1; fill=None
+    side,entry,sl,tp=p["side"],float(p["entry"]),float(p["sl"]),float(p["tp1"])
+    reference=float(p.get("price",entry)); risk=abs(entry-sl)
+    if risk<=0: return None
+    cost=max(0.0,float(spread))/risk
+    n=len(d); sg=1 if side=="BUY" else -1
+    is_stop=(side=="BUY" and entry>reference) or (side=="SELL" and entry<reference)
+    fill=None; fill_price=None
+    # Detecta o tipo de ordem e o lado correcto do toque.
     for j in range(i+1,min(i+1+BT_FILL,n)):
-        hi,lo=d.high.iat[j],d.low.iat[j]
-        if (lo<=entry if sg==1 else hi>=entry): fill=j; break
-        if (hi>=tp if sg==1 else lo<=tp): return None
+        op=float(d.open.iat[j]); hi=float(d.high.iat[j]); lo=float(d.low.iat[j])
+        touched=(hi>=entry if is_stop else lo<=entry) if side=="BUY" else (lo<=entry if is_stop else hi>=entry)
+        if touched:
+            if side=="BUY":
+                fill_price=max(entry,op) if is_stop else min(entry,op)
+            else:
+                fill_price=min(entry,op) if is_stop else max(entry,op)
+            fill=j
+            break
     if fill is None: return None
+    actual_risk=abs(fill_price-sl)
+    if actual_risk<=0: return None
+    actual_cost=max(0.0,float(spread))/actual_risk
     for j in range(fill,min(fill+BT_HOLD,n)):
-        hi,lo=d.high.iat[j],d.low.iat[j]
-        if (lo<=sl if sg==1 else hi>=sl): return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=-1-cost,result="LOSS")
-        if j>fill and (hi>=tp if sg==1 else lo<=tp): return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=MIN_RR-cost,result="WIN")
+        hi=float(d.high.iat[j]); lo=float(d.low.iat[j])
+        sl_hit=(lo<=sl if sg==1 else hi>=sl)
+        tp_hit=(hi>=tp if sg==1 else lo<=tp)
+        # Se SL e TP forem tocados na mesma vela, assume-se SL primeiro.
+        if sl_hit: return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=-1.0-actual_cost,result="LOSS")
+        if tp_hit:
+            reward=(tp-fill_price) if sg==1 else (fill_price-tp)
+            return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=reward/actual_risk-actual_cost,result="WIN")
     j=min(fill+BT_HOLD,n)-1
-    return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=sg*(d.close.iat[j]-entry)/risk-cost,result="TIMEOUT")
+    return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=sg*(float(d.close.iat[j])-fill_price)/actual_risk-actual_cost,result="TIMEOUT")
+
 
 def run_bt(d,spread,random_side=False,seed=7,progress=None,v21=False):
     rng=np.random.default_rng(seed); trades=[]; i=120; total=len(d)-122; cols=d.columns.get_indexer(["fh","fl"])
     while i<len(d)-2:
         if progress and i%500==0: progress(min((i-120)/max(total,1),1.0))
-        w=d.iloc[i-119:i+1].copy(); w.iloc[-2:,cols]=False  # fractais das 2 últimas velas ainda não confirmados
+        w=d.iloc[i-119:i+1].copy(); w.iloc[-2:,cols]=False
         try: p=plan(w,force_side=(str(rng.choice(["BUY","SELL"])) if random_side else None),v21=v21)
         except RuntimeError: i+=1; continue
         if p["state"].startswith("ZONA PENDENTE"):
@@ -297,7 +330,7 @@ def halves_ok(t):
 
 def verdict(sr,sb,half_ok=True):
     if sr["n"]<100: return "wait","AMOSTRA INSUFICIENTE (menos de 100 operações)"
-    if sr["exp"]<=0: return "sell","SEM VANTAGEM após custos"
+    if sr["exp"]<=0: return "wait","SEM VANTAGEM após custos"
     if sr["exp"]-2.58*sr["se"]<=0: return "wait","VANTAGEM NÃO COMPROVADA (dentro do ruído estatístico)"
     if sr["exp"]<=sb["exp"]: return "wait","NÃO BATE O CONTROLO ALEATÓRIO"
     if not half_ok: return "wait","NÃO SE MANTÉM NAS DUAS METADES DO PERÍODO"
@@ -311,7 +344,7 @@ def reliability(sym,gran,v21,spread,ncand=10000):
     return dict(k=k,msg=msg,n=int(sr["n"]),exp=float(sr["exp"]),days=int((raw.epoch.iloc[-1]-raw.epoch.iloc[0])/86400))
 
 # ---------------- Rompimento de Londres (ouro, M15) ----------------
-BO_END=8; BO_WIN_END=12; BO_EXIT=16   # horas UTC: range asiático 00h-08h; janela 08h-12h; saída 16h
+BO_END=8; BO_WIN_END=12; BO_EXIT=16
 
 def bo_prepare(d):
     d=d.copy(); t=pd.to_datetime(d.epoch,unit="s"); d["day"]=t.dt.date; d["hour"]=t.dt.hour
@@ -341,7 +374,7 @@ def run_breakout(d,spread,gran=900,rr=MIN_RR):
         if len(rest)==0: continue
         res=None
         for hi,lo in zip(rest.high,rest.low):
-            if (lo<=sl if sg==1 else hi>=sl): res=-1.0; break   # se SL e TP na mesma vela, conta SL
+            if (lo<=sl if sg==1 else hi>=sl): res=-1.0; break
             if (hi>=tp if sg==1 else lo<=tp): res=rr; break
         if res is None: res=sg*(float(rest.close.iat[-1])-entry)/R
         trades.append(dict(epoch=int(w.epoch.iat[j]),side=side,R=res-spread/R,result="WIN" if res>0 else "LOSS"))
@@ -396,7 +429,7 @@ def build_report_bo(b,rel=None):
            (f"<p><b>Fiabilidade histórica:</b> {escape(rel['msg'])} · expectância {rel['exp']:+.3f} R em {rel['n']} operações ({rel['days']} dias).</p>" if rel else "<p><b>Fiabilidade histórica:</b> indisponível neste momento.</p>")]
     return "".join(parts)
 
-# ---------------- Jump Index: saltos e risco ----------------
+# ---------------- Jump Index: estatística descritiva ----------------
 def jump_stats(d,gran,p=None):
     rg=d.high-d.low; base=rg.rolling(100,min_periods=20).median().shift(1)
     flag=(rg>4*base).fillna(False); n=int(flag.sum()); hours=len(d)*gran/3600
@@ -406,13 +439,14 @@ def jump_stats(d,gran,p=None):
 
 def jump_text(js):
     if js is None: return ""
-    if not js["size"]: return "<p><b>Saltos (Jump):</b> não detetei movimentos bruscos neste histórico recente.</p>"
-    p1=100*(1-float(np.exp(-js["rate"])))
-    t=(f"<p><b>Saltos (Jump):</b> em ~{js['hours']:.0f} h de histórico houve {js['n']} movimentos bruscos (≈ {js['rate']:.1f} por hora), de tamanho típico {f(js['size'])} pontos. "
-       f"A probabilidade de pelo menos um salto numa hora é de ≈ {p1:.0f}%. O sentido de cada salto é aleatório, para cima ou para baixo.</p>")
+    if not js["size"]: return "<p><b>Saltos (Jump):</b> não foram identificados movimentos bruscos segundo o critério usado neste histórico.</p>"
+    t=(f"<p><b>Saltos (Jump):</b> foram identificados {js['n']} movimentos bruscos em cerca de {js['hours']:.0f} horas de histórico "
+       f"(média observada: {js['rate']:.2f} por hora), com amplitude típica de {f(js['size'])} pontos. "
+       "Esta frequência descreve apenas o período analisado; não é uma probabilidade nem uma previsão.</p>")
     if js["ratio"] is not None:
-        t+=(f"<p><b>O teu stop:</b> equivale a {js['ratio']:.1f}× o salto típico. "+("Um único salto contra ti pode ultrapassar o stop e a perda ficar maior que 1R. Reduz o lote." if js["ratio"]<1 else "Um salto contra ti consome grande parte do stop; dimensiona o lote para essa perda.")+"</p>")
-    t+="<p><b>Nota:</b> o Jump é gerado por algoritmo aleatório. Nenhum sinal tem vantagem comprovada; a gestão do risco é o que protege a conta.</p>"
+        t+=(f"<p><b>O teu stop:</b> equivale a {js['ratio']:.1f}× a amplitude típica observada. "
+            +("Um movimento brusco contra a posição pode ultrapassar o stop e causar perda superior à planeada. Reduz o lote." if js["ratio"]<1 else "Um movimento brusco contra a posição pode consumir parte importante do stop; dimensiona o lote com prudência.")+"</p>")
+    t+="<p><b>Nota:</b> estatísticas históricas não permitem prever o próximo salto. Mantém a gestão de risco.</p>"
     return t
 
 def entry_box(p):
@@ -424,14 +458,18 @@ def entry_box(p):
                 f'<div class="eb-sub">O preço afastou-se da zona planeada ({zone}). Toca em Analisar gráfico para um plano novo.</div></div>')
     if p["plan_quality"]=="Rever níveis":
         return '<div class="entrybox eb-wait"><div class="eb-title">⚠ PLANO SEM NÍVEIS VÁLIDOS</div><div class="eb-sub">Direção identificada, mas os níveis não passam nas validações. Não entrar.</div></div>'
-    buy=p["side"]=="BUY"
+    buy=p["side"]=="BUY"; price=float(p["price"]); entry=float(p["entry"])
+    eps=max(abs(price)*1e-8,1e-10)
+    if abs(entry-price)<=eps: order="BUY MARKET" if buy else "SELL MARKET"
+    elif buy: order="BUY LIMIT" if entry<price else "BUY STOP"
+    else: order="SELL LIMIT" if entry>price else "SELL STOP"
     grid=(f'<div class="eb-grid"><div><span>STOP LOSS</span><b class="s">{f(p["sl"])}</b></div>'
           f'<div><span>TAKE PROFIT 1</span><b class="t">{f(p["tp1"])}</b></div>'
           f'<div><span>R:R</span><b>1:{p["rr1"]:.2f}</b></div></div>')
-    return (f'<div class="entrybox {"eb-buy" if buy else "eb-sell"}"><div class="eb-title">{"▲ BUY LIMIT" if buy else "▼ SELL LIMIT"} · ENTRADA</div>'
+    return (f'<div class="entrybox {"eb-buy" if buy else "eb-sell"}"><div class="eb-title">{"▲" if buy else "▼"} {order} · ENTRADA</div>'
             f'<div class="eb-price">{f(p["entry"])}</div><div class="eb-sub">{zone}</div>{grid}</div>')
 
-# ---------------- relatório no novo formato ----------------
+# ---------------- relatório ----------------
 def build_report(p,d,visual,rel=None,js=None):
     last=d.iloc[-1]; rec=d.iloc[-100:]
     sup=[float(x) for x in rec.loc[rec.fl,"low"].tail(8) if float(x)<p["price"]]
@@ -446,8 +484,7 @@ def build_report(p,d,visual,rel=None,js=None):
            f"<p><b>Indicadores:</b> RSI {p['rsi']:.1f}; MACD {macd} do sinal; ATR {f(p['atr'])}.</p>",
            f"<p><b>Pontuação:</b> BUY {p['buy']} · SELL {p['sell']} (força técnica, não probabilidade).</p>",
            (f"<p><b>Fiabilidade histórica:</b> {escape(rel['msg'])} · expectância {rel['exp']:+.3f} R em {rel['n']} operações ({rel['days']} dias).</p>" if rel else "<p><b>Fiabilidade histórica:</b> indisponível neste momento.</p>")]
-    if p["entry"] is None:
-        parts.append("<p><b>Plano:</b> sem entrada operacional. Aguardar nova configuração.</p>")
+    if p["entry"] is None: parts.append("<p><b>Plano:</b> sem entrada operacional. Aguardar nova configuração.</p>")
     else:
         parts.append(f"<p><b>Estado:</b> {escape(p['state'])}</p>")
         parts.append(f"<p style='margin-top:10px'><b>Activação:</b> {escape(p['trigger'])}</p><p><b>Invalidação:</b> {escape(p['invalid'])}</p>")
@@ -488,9 +525,16 @@ with st.container(border=True):
     usev21=st.checkbox("Usar filtros V21 (experimental)",value=False)
     with st.expander("Definições avançadas"):
         spread=st.number_input("Spread do ativo (unid. de preço)",min_value=0.0,value=(0.30 if (chosen and "XAU" in chosen.upper()) else 0.0),step=0.05,format="%.4f",key=f"sp_{chosen}")
+    # V26: invalida o relatório quando qualquer parâmetro da análise muda.
+    config_sig=(mercado,chosen,estr,tf,platform,bool(usev21),float(spread))
+    previous_sig=st.session_state.get("_v26_config_sig")
+    if previous_sig is not None and previous_sig!=config_sig:
+        st.session_state.pop("v19",None)
+    st.session_state["_v26_config_sig"]=config_sig
     run=st.button("Analisar gráfico")
     st.markdown('<div class="warn">Não arrisques dinheiro real apenas com um sinal automático. O sistema não garante resultados. Testa primeiro em Demo.</div>',unsafe_allow_html=True)
 
+res_state=st.session_state.get("v19")
 if run:
     if not chosen: st.warning("Seleciona primeiro o ativo.")
     else:
@@ -509,11 +553,11 @@ if run:
             except Exception: rel=None
             with st.spinner("A preparar o relatório..."):
                 if bo_mode:
-                    st.session_state["v19"]=dict(mode="bo",b=bp,body=build_report_bo(bp,rel),age=age,epoch=int(d.epoch.iloc[-1]),sym=sym,tf="M15",rel=rel)
+                    st.session_state["v19"]=dict(mode="bo",b=bp,body=build_report_bo(bp,rel),age=age,epoch=int(d.epoch.iloc[-1]),sym=sym,tf="M15",rel=rel,config_sig=config_sig)
                 else:
                     js=jump_stats(d,TF[tf],p) if mercado=="Índices Sintéticos" else None
                     body,sup,res=build_report(p,d,visual,rel,js)
-                    st.session_state["v19"]=dict(mode="trend",p=p,body=body,sup=sup,res=res,age=age,epoch=int(d.epoch.iloc[-1]),sym=sym,tf=tf,visual=visual,rel=rel)
+                    st.session_state["v19"]=dict(mode="trend",p=p,body=body,sup=sup,res=res,age=age,epoch=int(d.epoch.iloc[-1]),sym=sym,tf=tf,visual=visual,rel=rel,config_sig=config_sig)
                 res_state=st.session_state["v19"]
         except Exception as e:
             st.session_state.pop("v19",None); res_state=None; st.error(str(e))
