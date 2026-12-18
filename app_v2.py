@@ -5,7 +5,7 @@ from html import escape
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADER47"; VERSION="V20"
+APP="DONCULLER-TRADER47"; VERSION="V21"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
@@ -41,7 +41,7 @@ div.stButton>button{background:linear-gradient(90deg,#1b6fe8,#2b9bff);color:#fff
 .foot{color:#6f819c;font-size:14px;text-align:center;line-height:1.6;margin:18px 6px}
 </style>""",unsafe_allow_html=True)
 
-# ---------------- motor (V18, sem alterações de lógica) ----------------
+# ---------------- motor ----------------
 def deriv(payload,timeout=20):
     ws=None
     try:
@@ -94,6 +94,17 @@ def candles(symbol,gran,count=300):
     if age>max(gran*2.5,900): raise RuntimeError("Dados demasiado antigos (mercado fechado?); análise cancelada.")
     return d,age
 
+def add_v21(d):
+    c,h,l=d.close,d.high,d.low
+    up=h.diff(); dn=-l.diff()
+    pdm=pd.Series(np.where((up>dn)&(up>0),up,0.0),index=d.index); mdm=pd.Series(np.where((dn>up)&(dn>0),dn,0.0),index=d.index)
+    pdi=100*pdm.ewm(alpha=1/14,adjust=False).mean()/d.atr; mdi=100*mdm.ewm(alpha=1/14,adjust=False).mean()/d.atr
+    dx=100*(pdi-mdi).abs()/(pdi+mdi).replace(0,np.nan)
+    d["adx"]=dx.ewm(alpha=1/14,adjust=False).mean().fillna(0)
+    d["ema200"]=c.ewm(span=200,adjust=False).mean()
+    rg=h-l; d["jump5"]=(rg>3*rg.rolling(100,min_periods=20).median()).rolling(5,min_periods=1).max().fillna(0)
+    return d
+
 def indicators(d):
     d=d.copy(); c,h,l=d.close,d.high,d.low
     d["ema20"]=c.ewm(span=20,adjust=False).mean(); d["ema50"]=c.ewm(span=50,adjust=False).mean()
@@ -108,9 +119,9 @@ def indicators(d):
     for i in range(2,len(d)-2):
         d.loc[i,"fh"]=h.iloc[i]>max(h.iloc[i-2],h.iloc[i-1],h.iloc[i+1],h.iloc[i+2])
         d.loc[i,"fl"]=l.iloc[i]<min(l.iloc[i-2],l.iloc[i-1],l.iloc[i+1],l.iloc[i+2])
-    return d
+    return add_v21(d)
 
-def plan(d,force_side=None):
+def plan(d,force_side=None,v21=False):
     a,b=d.iloc[-1],d.iloc[-2]; price=float(a.close); atr=float(a.atr)
     if not np.isfinite(atr) or atr<=0: raise RuntimeError("ATR inválido.")
     buy=sell=0; br=[]; sr=[]
@@ -124,6 +135,7 @@ def plan(d,force_side=None):
     elif a.close<a.open and a.close<b.close: sell+=1; sr.append("vela fechada vendedora")
     side="BUY" if buy>=3 and buy-sell>=2 else "SELL" if sell>=3 and sell-buy>=2 else "AGUARDAR"
     if force_side: side=force_side
+    elif v21 and side!="AGUARDAR" and (a.adx<20 or a.jump5>0 or (side=="BUY" and price<a.ema200) or (side=="SELL" and price>a.ema200)): side="AGUARDAR"
     out=dict(side=side,buy=buy,sell=sell,price=price,atr=atr,rsi=float(a.rsi),ema20=float(a.ema20),ema50=float(a.ema50),
              macd=float(a.macd),macds=float(a.macds),br=br,sr=sr,lo=None,hi=None,entry=None,sl=None,tp=None,tp1=None,tp2=None,
              rr=None,rr1=None,rr2=None,obstacle=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
@@ -135,6 +147,7 @@ def plan(d,force_side=None):
     if side=="BUY":
         anchor=min(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
         sl=min(swinglo-.25*atr,lo-.8*atr); entry=(lo+hi)/2; risk=entry-sl
+        if v21 and risk>2*atr: sl=entry-2*atr; risk=2*atr
         tp1=entry+MIN_RR*risk
         structural=sorted(set(float(x) for x in highs if float(x)>tp1)); tp2=structural[0] if structural else None
         oc=sorted(set(float(x) for x in highs if entry<float(x)<tp1)); obstacle=oc[0] if oc else None
@@ -145,6 +158,7 @@ def plan(d,force_side=None):
     else:
         anchor=max(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
         sl=max(swinghi+.25*atr,hi+.8*atr); entry=(lo+hi)/2; risk=sl-entry
+        if v21 and risk>2*atr: sl=entry+2*atr; risk=2*atr
         tp1=entry-MIN_RR*risk
         structural=sorted((float(x) for x in lows if float(x)<tp1),reverse=True); tp2=structural[0] if structural else None
         oc=sorted((float(x) for x in lows if tp1<float(x)<entry),reverse=True); obstacle=oc[0] if oc else None
@@ -219,7 +233,7 @@ def indicators_fast(d):
     nl=pd.concat([l.shift(2),l.shift(1),l.shift(-1),l.shift(-2)],axis=1)
     d["fh"]=(h>nh.max(axis=1))&nh.notna().all(axis=1)
     d["fl"]=(l<nl.min(axis=1))&nl.notna().all(axis=1)
-    return d
+    return add_v21(d)
 
 def simulate(d,i,p,spread):
     side,entry,sl,tp=p["side"],p["entry"],p["sl"],p["tp1"]
@@ -232,16 +246,16 @@ def simulate(d,i,p,spread):
     for j in range(fill,min(fill+BT_HOLD,n)):
         hi,lo=d.high.iat[j],d.low.iat[j]
         if (lo<=sl if sg==1 else hi>=sl): return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=-1-cost,result="LOSS")
-        if (hi>=tp if sg==1 else lo<=tp): return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=MIN_RR-cost,result="WIN")
+        if j>fill and (hi>=tp if sg==1 else lo<=tp): return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=MIN_RR-cost,result="WIN")
     j=min(fill+BT_HOLD,n)-1
     return dict(end=j,epoch=int(d.epoch.iat[fill]),side=side,R=sg*(d.close.iat[j]-entry)/risk-cost,result="TIMEOUT")
 
-def run_bt(d,spread,random_side=False,seed=7,progress=None):
+def run_bt(d,spread,random_side=False,seed=7,progress=None,v21=False):
     rng=np.random.default_rng(seed); trades=[]; i=120; total=len(d)-122; cols=d.columns.get_indexer(["fh","fl"])
     while i<len(d)-2:
         if progress and i%500==0: progress(min((i-120)/max(total,1),1.0))
         w=d.iloc[i-119:i+1].copy(); w.iloc[-2:,cols]=False  # fractais das 2 últimas velas ainda não confirmados
-        try: p=plan(w,force_side=(str(rng.choice(["BUY","SELL"])) if random_side else None))
+        try: p=plan(w,force_side=(str(rng.choice(["BUY","SELL"])) if random_side else None),v21=v21)
         except RuntimeError: i+=1; continue
         if p["state"].startswith("ZONA PENDENTE"):
             t=simulate(d,i,p,spread)
@@ -263,11 +277,16 @@ def stats_bt(t):
     lo,hi=wilson(w,n)
     return dict(n=n,win=w/n,lo=lo,hi=hi,exp=float(t.R.mean()),se=float(t.R.std(ddof=1)/np.sqrt(n)) if n>1 else 0.0,pf=(gp/gl if gl else 99.0),tot=float(t.R.sum()),dd=dd,streak=s)
 
-def verdict(sr,sb):
+def halves_ok(t):
+    if len(t)<20: return False
+    h=len(t)//2; return bool(t.R.iloc[:h].mean()>0 and t.R.iloc[h:].mean()>0)
+
+def verdict(sr,sb,half_ok=True):
     if sr["n"]<100: return "wait","AMOSTRA INSUFICIENTE (menos de 100 operações)"
     if sr["exp"]<=0: return "sell","SEM VANTAGEM após custos"
-    if sr["exp"]-1.96*sr["se"]<=0: return "wait","VANTAGEM NÃO COMPROVADA (dentro do ruído estatístico)"
+    if sr["exp"]-2.58*sr["se"]<=0: return "wait","VANTAGEM NÃO COMPROVADA (dentro do ruído estatístico)"
     if sr["exp"]<=sb["exp"]: return "wait","NÃO BATE O CONTROLO ALEATÓRIO"
+    if not half_ok: return "wait","NÃO SE MANTÉM NAS DUAS METADES DO PERÍODO"
     return "buy","INDÍCIO DE VANTAGEM — validar em demo e noutro período"
 
 # ---------------- relatório no novo formato ----------------
@@ -307,13 +326,18 @@ st.markdown(f'<h1 class="brand">DONCULLER<span>-</span>TRADER47</h1><div class="
 
 try: rows=symbols()
 except Exception as e: st.error(f"Não foi possível obter os instrumentos Deriv: {e}"); st.stop()
-order=["Índices sintéticos","Forex","Cripto","Commodities e metais","Índices e acções","Outros"]
-items=sorted(rows,key=lambda x:(order.index(category(x)),label(x)))
-names={f"{label(x)}  ({category(x)})":x for x in items}
+
+def in_market(x,m):
+    sym=str(x.get("underlying_symbol") or x.get("symbol") or ""); cat=category(x)
+    if m=="Índices Sintéticos": return cat=="Índices sintéticos"
+    return cat in ("Forex","Commodities e metais") or sym.startswith("frx")
 
 with st.container(border=True):
     st.markdown('<h3 class="step">01 · Preparar análise</h3>',unsafe_allow_html=True)
-    chosen=st.selectbox("Ativo",list(names),index=None,placeholder="Selecionar ativo…")
+    mercado=st.selectbox("Mercado",["Índices Sintéticos","Forex"])
+    items=sorted([x for x in rows if in_market(x,mercado)],key=label)
+    names={label(x):x for x in items}
+    chosen=st.selectbox("Ativo",list(names),index=None,placeholder="Selecionar ativo…",key=f"ativo_{mercado}")
     c1,c2=st.columns(2)
     tf=c1.selectbox("Timeframe",list(TF),index=2)
     platform=c2.selectbox("Plataforma",["Deriv MT5","MT5 de outro broker","cTrader","TradingView","Outra"])
@@ -322,6 +346,7 @@ with st.container(border=True):
     if upload:
         try: img=Image.open(upload); img.load()
         except (UnidentifiedImageError,OSError): st.error("Imagem inválida.")
+    usev21=st.checkbox("Usar filtros V21 (experimental)",value=False)
     run=st.button("Analisar gráfico")
     st.markdown('<div class="warn">Não arrisques dinheiro real apenas com um sinal automático. O sistema não garante resultados. Testa primeiro em Demo.</div>',unsafe_allow_html=True)
 
@@ -331,7 +356,7 @@ if run:
         item=names[chosen]; sym=item.get("underlying_symbol") or item.get("symbol")
         try:
             with st.spinner("A obter velas fechadas e a validar os níveis..."):
-                d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d)
+                d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d,v21=usev21)
                 visual=comment_image(img,{"platform":platform,"display":chosen,"tf":tf},MODEL) if img is not None else None
                 body,sup,res=build_report(p,d,visual)
                 st.session_state["v19"]=dict(p=p,body=body,sup=sup,res=res,age=age,epoch=int(d.epoch.iloc[-1]),sym=sym,tf=tf,visual=visual)
@@ -360,7 +385,7 @@ with st.container(border=True):
 
 with st.container(border=True):
     st.markdown('<h3 class="step">03 · Backtest do motor</h3>',unsafe_allow_html=True)
-    st.caption("Usa o ativo e o timeframe escolhidos no cartão 01. Compara o motor com direção aleatória.")
+    st.caption("Usa o ativo e o timeframe escolhidos no cartão 01. Compara a V20, a V21 (com filtros) e direção aleatória.")
     b1,b2=st.columns(2)
     ncand=b1.selectbox("Velas",[5000,10000,20000],index=1)
     spread=b2.number_input("Spread (unid. de preço)",min_value=0.0,value=(0.40 if (chosen and "XAU" in chosen.upper()) else 0.0),step=0.05,format="%.4f",key=f"sp_{chosen}")
@@ -373,28 +398,31 @@ with st.container(border=True):
                 bar=st.progress(0.0,text="A descarregar histórico...")
                 raw=fetch_hist(sym_bt,TF[tf],ncand); dd_=indicators_fast(raw)
                 bar.progress(0.0,text="A simular o motor...")
-                tr=run_bt(dd_,spread,False,progress=lambda x:bar.progress(x*0.5,text="A simular o motor..."))
-                bar.progress(0.5,text="A simular o controlo aleatório...")
-                tb=run_bt(dd_,spread,True,progress=lambda x:bar.progress(0.5+x*0.5,text="A simular o controlo aleatório..."))
+                tr=run_bt(dd_,spread,False,progress=lambda x:bar.progress(x/3,text="A simular o motor V20..."))
+                t21=run_bt(dd_,spread,False,v21=True,progress=lambda x:bar.progress(1/3+x/3,text="A simular o motor V21..."))
+                tb=run_bt(dd_,spread,True,v21=True,progress=lambda x:bar.progress(2/3+x/3,text="A simular o controlo aleatório..."))
                 bar.empty()
-                st.session_state["bt"]=dict(tr=tr,tb=tb,sym=sym_bt,tf=tf,n=len(raw),spread=spread,
+                st.session_state["bt"]=dict(tr=tr,t21=t21,tb=tb,sym=sym_bt,tf=tf,n=len(raw),spread=spread,
                                             t0=int(raw.epoch.iloc[0]),t1=int(raw.epoch.iloc[-1]))
             except Exception as e:
                 st.session_state.pop("bt",None); st.error(str(e))
     bt=st.session_state.get("bt")
     if bt:
-        sr,sb=stats_bt(bt["tr"]),stats_bt(bt["tb"]); k,msg=verdict(sr,sb)
+        s20,sr,sb=stats_bt(bt["tr"]),stats_bt(bt["t21"]),stats_bt(bt["tb"]); k,msg=verdict(sr,sb,halves_ok(bt["t21"]))
         st.markdown(f'<span class="badge {k}">{msg}</span>',unsafe_allow_html=True)
         fm=lambda s:[f'{s["n"]}',f'{s["win"]:.1%}',f'{s["lo"]:.0%}–{s["hi"]:.0%}',f'{s["exp"]:+.3f} R',f'{s["pf"]:.2f}',f'{s["tot"]:+.1f} R',f'{s["dd"]:.1f} R',f'{s["streak"]}']
-        tbl=pd.DataFrame({"Motor":fm(sr),"Aleatório":fm(sb)},index=["Operações","Win rate","IC 95%","Expectância/op.","Profit factor","Total","Drawdown máx.","Máx. losses seguidos"])
+        tbl=pd.DataFrame({"V20":fm(s20),"V21":fm(sr),"Aleatório":fm(sb)},index=["Operações","Win rate","IC 95%","Expectância/op.","Profit factor","Total","Drawdown máx.","Máx. losses seguidos"])
         st.dataframe(tbl,use_container_width=True)
+        t21=bt["t21"]
+        if len(t21)>=2:
+            hh=len(t21)//2; st.caption(f'V21 por metades do período: 1ª {t21.R.iloc[:hh].mean():+.3f} R ({hh} op.) · 2ª {t21.R.iloc[hh:].mean():+.3f} R ({len(t21)-hh} op.). O veredicto refere-se à V21 contra o aleatório.')
         a0=datetime.fromtimestamp(bt["t0"],timezone.utc); a1=datetime.fromtimestamp(bt["t1"],timezone.utc)
         st.caption(f'{bt["sym"]} · {bt["tf"]} · {bt["n"]} velas ({a0:%Y-%m-%d} a {a1:%Y-%m-%d} UTC) · spread {bt["spread"]}. Só há vantagem se a expectância do Motor for claramente positiva, melhor que o Aleatório e com 100+ operações.')
-        if not bt["tr"].empty:
-            h=bt["tr"].copy(); h["Hora UTC"]=pd.to_datetime(h.epoch,unit="s").dt.hour
+        if not bt["t21"].empty:
+            h=bt["t21"].copy(); h["Hora UTC"]=pd.to_datetime(h.epoch,unit="s").dt.hour
             g=h.groupby("Hora UTC").R.agg(["count","mean"]).round(3); g.columns=["Operações","Expectância R"]
             st.markdown("<b>Por hora UTC</b> (mín. 5 operações)",unsafe_allow_html=True)
             st.dataframe(g[g["Operações"]>=5],use_container_width=True)
-            st.download_button("Descarregar operações (CSV)",bt["tr"].to_csv(index=False),file_name=f'backtest_{bt["sym"]}_{bt["tf"]}.csv')
+            st.download_button("Descarregar operações (CSV)",bt["t21"].to_csv(index=False),file_name=f'backtest_{bt["sym"]}_{bt["tf"]}.csv')
 
 st.markdown('<div class="foot">A análise usa velas reais da Deriv; o screenshot só serve para comentário visual. Nenhuma taxa de acerto é garantida; valida o sistema com backtest antes de usar dinheiro real.</div>',unsafe_allow_html=True)
