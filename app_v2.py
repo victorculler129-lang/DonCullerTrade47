@@ -5,7 +5,7 @@ from html import escape
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADER47"; VERSION="V24"
+APP="DONCULLER-TRADER47"; VERSION="V25"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
@@ -53,7 +53,7 @@ div.stButton>button{background:linear-gradient(90deg,#1b6fe8,#2b9bff);color:#fff
 .foot{color:#6f819c;font-size:14px;text-align:center;line-height:1.6;margin:18px 6px}
 </style>""",unsafe_allow_html=True)
 
-# ---------------- motor ----------------
+# ---------------- motor (V18, sem alterações de lógica) ----------------
 def deriv(payload,timeout=20):
     ws=None
     try:
@@ -153,7 +153,10 @@ def plan(d,force_side=None,v21=False):
              rr=None,rr1=None,rr2=None,obstacle=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
     if side=="AGUARDAR": return out
     recent=d.iloc[-100:]; lows=recent.loc[recent.fl,"low"].tail(8); highs=recent.loc[recent.fh,"high"].tail(8)
-    swinglo=float(lows.min()) if len(lows) else float(recent.low.tail(20).min()base64swinghi=float(highs.max()) if len(highs) else float(recent.high.tail(20).max())
+    low_src=lows if len(lows) else recent.low.tescape)
+    high_src=highs if len(highs) else recent.high.tail(20)
+    swinglo=float(low_src.min())
+    swinghi=float(high_src.max())
     half=max(.12*atr,abs(price)*.00002)
     if side=="BUY":
         anchor=min(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
@@ -206,7 +209,7 @@ def comment_image(img,meta,model):
 
 def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 
-# ---------------- backtest interno (sem lookahead) ----------------
+# ---------------- backtest (sem lookahead) ----------------
 BT_FILL=10; BT_HOLD=48
 
 def fetch_hist(symbol,gran,total):
@@ -462,7 +465,6 @@ st.markdown(f'<h1 class="brand">DONCULLER<span>-</span>TRADER47</h1><div class="
 
 try: rows=symbols()
 except Exception as e: st.error(f"Não foi possível obter os instrumentos Deriv: {e}"); st.stop()
-
 def in_market(x,m):
     sym=str(x.get("underlying_symbol") or x.get("symbol") or ""); cat=category(x)
     if m=="Índices Sintéticos": return cat=="Índices sintéticos"
