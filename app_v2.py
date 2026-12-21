@@ -5,24 +5,17 @@ from html import escape
 import requests, numpy as np, pandas as pd, streamlit as st, websocket
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADE47"; VERSION="V18.1 EDGE"
+APP="DONCULLER-TRADE47"; VERSION="V18.1 PRECISÃO"
 WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
 OR_URL="https://openrouter.ai/api/v1/chat/completions"
 MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
 TF={"M1":60,"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":86400}
-
-# ---- Parâmetros de qualidade do sinal ----
-DEFAULT_RR=1.5        # RR do TP1 (ajustável na barra lateral)
-ADX_MIN=20            # abaixo disto o mercado é lateral -> sem sinal
-MAX_RISK_ATR=3.5      # stop máximo em ATR (stops enormes degradam o RR real)
+MIN_RR=1.5                      # RR base (a IA calibra o melhor RR por activo/timeframe)
+RR_GRID=(1.0,1.25,1.5,2.0)      # RR testados internamente
+ADX_MIN=20                      # força de tendência mínima para pontuar
+MAX_RISK_ATR=3.0                # SL nunca mais longe do que isto (em ATR)
 HTF_K={60:5,300:3,900:4,1800:2,3600:4,14400:6,86400:5}  # timeframe superior = base x K
-# ---- Parâmetros do backtest ----
-CANDLES=3000          # velas usadas (a Deriv permite até 5000)
-MAX_WAIT=6            # velas à espera do recuo à zona
-MAX_HOLD=40           # velas máximas em operação
-COST_R=0.05           # custo (spread/slippage) por operação, em R
-MIN_TRADES=20         # amostra mínima para confiar no teste
-MIN_EXP=0.05          # expectativa mínima (R por operação)
+MAX_WAIT=6; MAX_HOLD=40; COST_R=0.05; MIN_TRADES=15     # parâmetros do teste interno
 
 st.set_page_config(page_title=APP,page_icon="🦁",layout="wide")
 st.markdown("""<style>
@@ -47,8 +40,6 @@ section[data-testid="stSidebar"]{background:#0b1b2d}
 div.stButton>button{background:#6d28d9;color:white;border:1px solid #a78bfa;font-weight:800;min-height:46px}
 div.stButton>button:hover{background:#7c3aed;color:white;border-color:#c4b5fd}
 </style>""",unsafe_allow_html=True)
-
-def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 
 def deriv(payload,timeout=20):
     ws=None
@@ -87,7 +78,7 @@ def category(x):
 def label(x):
     return f"{txt(x.get('display_name') or x.get('underlying_symbol_name') or x.get('symbol'))} · {txt(x.get('underlying_symbol') or x.get('symbol'))}"
 
-def candles(symbol,gran,count=CANDLES):
+def candles(symbol,gran,count=1500):
     msg=deriv({"ticks_history":symbol,"adjust_start_time":1,"count":count,"end":"latest","start":1,"style":"candles","granularity":gran,"req_id":12},timeout=30)
     rows=msg.get("candles")
     if not isinstance(rows,list) or len(rows)<100: raise RuntimeError("Velas insuficientes.")
@@ -103,22 +94,23 @@ def candles(symbol,gran,count=CANDLES):
     if age>max(gran*2.5,900): raise RuntimeError("Dados demasiado antigos; análise cancelada.")
     return d,age
 
-def add_htf(d,gran):
-    """Tendência do timeframe superior (reamostrado das mesmas velas), sem olhar para o futuro:
-    só usa velas HTF já completamente fechadas na altura de cada vela base."""
+def _gran(d):
+    g=float(d.epoch.diff().median())
+    return min(HTF_K,key=lambda k:abs(k-g))
+
+def _htf(d,gran):
+    """Tendência do timeframe superior (reamostrado das mesmas velas), só com velas HTF já fechadas."""
     step=gran*HTF_K[gran]
     g=d.groupby((d.epoch//step*step).values)
-    h=pd.DataFrame({"open":g.open.first(),"high":g.high.max(),"low":g.low.min(),"close":g.close.last()})
-    h.index.name="start"; h=h.reset_index()
+    h=pd.DataFrame({"close":g.close.last()}); h.index.name="start"; h=h.reset_index()
     c=h.close; e20=c.ewm(span=20,adjust=False).mean(); e50=c.ewm(span=50,adjust=False).mean()
     h["trend"]=np.where((e20>e50)&(c>e50),1,np.where((e20<e50)&(c<e50),-1,0))
     h["end"]=(h.start+step).astype("int64")
     left=pd.DataFrame({"t":(d.epoch+gran).astype("int64")})
     m=pd.merge_asof(left,h[["end","trend"]],left_on="t",right_on="end",direction="backward")
-    d["htf"]=m.trend.fillna(0).astype(int).values
-    return d
+    return m.trend.fillna(0).astype(int).values
 
-def indicators(d,gran):
+def indicators(d):
     d=d.copy(); c,h,l=d.close,d.high,d.low
     d["ema20"]=c.ewm(span=20,adjust=False).mean(); d["ema50"]=c.ewm(span=50,adjust=False).mean()
     delta=c.diff(); g=delta.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
@@ -128,27 +120,23 @@ def indicators(d,gran):
     d["macds"]=d.macd.ewm(span=9,adjust=False).mean()
     prev=c.shift(1); tr=pd.concat([h-l,(h-prev).abs(),(l-prev).abs()],axis=1).max(axis=1)
     d["atr"]=tr.ewm(alpha=1/14,adjust=False).mean()
-    # ADX / DI (Wilder): mede se há tendência ou mercado lateral
+    # fractais (vectorizado; as 2 últimas velas nunca são fractais)
+    d["fh"]=(h>h.shift(1))&(h>h.shift(2))&(h>h.shift(-1))&(h>h.shift(-2))
+    d["fl"]=(l<l.shift(1))&(l<l.shift(2))&(l<l.shift(-1))&(l<l.shift(-2))
+    # ADX / DI: tendência vs mercado lateral
     up=h.diff(); dn=-l.diff()
-    pdm=pd.Series(np.where((up>dn)&(up>0),up,0.0),index=d.index)
-    mdm=pd.Series(np.where((dn>up)&(dn>0),dn,0.0),index=d.index)
+    pdm=pd.Series(np.where((up>dn)&(up>0),up,0.0),index=d.index); mdm=pd.Series(np.where((dn>up)&(dn>0),dn,0.0),index=d.index)
     atr=d.atr.replace(0,np.nan)
     d["pdi"]=(100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr).fillna(0)
     d["mdi"]=(100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr).fillna(0)
     dx=100*(d.pdi-d.mdi).abs()/(d.pdi+d.mdi).replace(0,np.nan)
     d["adx"]=dx.ewm(alpha=1/14,adjust=False).mean().fillna(0)
-    return add_htf(d,gran)
+    d["htf"]=_htf(d,_gran(d))
+    return d
 
-def fractals(w):
-    """Fractais de 5 velas (vectorizado). As 2 últimas velas nunca são fractais -> sem look-ahead."""
-    h,l=w.high,w.low
-    fh=(h>h.shift(1))&(h>h.shift(2))&(h>h.shift(-1))&(h>h.shift(-2))
-    fl=(l<l.shift(1))&(l<l.shift(2))&(l<l.shift(-1))&(l<l.shift(-2))
-    return fh,fl
-
-def plan(d,rr=DEFAULT_RR):
-    """Direcção V17 + filtros de qualidade (ADX, tendência HTF, inclinação EMA50, DI)
-    + bloqueio de stops largos e de obstáculos antes do TP1."""
+def plan(d,rr=None,_cal=True):
+    """Motor direccional V17 + confirmação de tendência (timeframe superior, ADX/DI, inclinação EMA50).
+    SL no swing mais próximo; TP1 respeita obstáculos; RR calibrado por backtest interno."""
     a,b=d.iloc[-1],d.iloc[-2]; price=float(a.close); atr=float(a.atr)
     if not np.isfinite(atr) or atr<=0: raise RuntimeError("ATR inválido.")
     buy=sell=0; br=[]; sr=[]
@@ -160,112 +148,104 @@ def plan(d,rr=DEFAULT_RR):
     elif 32<a.rsi<50: sell+=1; sr.append(f"RSI {a.rsi:.1f}")
     if a.close>a.open and a.close>b.close: buy+=1; br.append("vela fechada compradora")
     elif a.close<a.open and a.close<b.close: sell+=1; sr.append("vela fechada vendedora")
-    side="BUY" if buy>=3 and buy-sell>=2 else "SELL" if sell>=3 and sell-buy>=2 else "AGUARDAR"
-    out=dict(side=side,raw=side,ok=False,blocks=[],gate="—",buy=buy,sell=sell,price=price,atr=atr,rsi=float(a.rsi),
-             ema20=float(a.ema20),ema50=float(a.ema50),macd=float(a.macd),macds=float(a.macds),adx=float(a.adx),htf=int(a.htf),
-             br=br,sr=sr,lo=None,hi=None,entry=None,sl=None,tp=None,tp1=None,tp2=None,rr=None,rr1=None,rr2=None,obstacle=None,
-             state="Sem direcção validada",trigger="—",invalid="—",plan_quality="Sem plano")
+    # reforço de precisão: operar a favor da tendência maior
+    if int(a.htf)==1: buy+=2; br.append("timeframe superior em alta")
+    elif int(a.htf)==-1: sell+=2; sr.append("timeframe superior em baixa")
+    if a.adx>=ADX_MIN:
+        if a.pdi>a.mdi: buy+=1; br.append(f"ADX {a.adx:.0f} com +DI dominante")
+        elif a.mdi>a.pdi: sell+=1; sr.append(f"ADX {a.adx:.0f} com -DI dominante")
+    slope=float(a.ema50-d.ema50.iloc[-6])
+    if slope>0: buy+=1; br.append("EMA50 inclinada para cima")
+    elif slope<0: sell+=1; sr.append("EMA50 inclinada para baixo")
+    side="BUY" if buy>=4 and buy-sell>=2 else "SELL" if sell>=4 and sell-buy>=2 else "AGUARDAR"
+    out=dict(side=side,ok=False,bt=None,rr_used=None,buy=buy,sell=sell,price=price,atr=atr,rsi=float(a.rsi),ema20=float(a.ema20),ema50=float(a.ema50),
+             macd=float(a.macd),macds=float(a.macds),adx=float(a.adx),htf=int(a.htf),br=br,sr=sr,lo=None,hi=None,entry=None,sl=None,tp=None,tp1=None,tp2=None,
+             rr=None,rr1=None,rr2=None,obstacle=None,state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano")
     if side=="AGUARDAR": return out
-
-    def reject(blocks):
-        out.update(side="AGUARDAR",blocks=blocks,state="Filtrado: "+"; ".join(blocks),plan_quality="Sem plano")
-        return out
-
-    want=1 if side=="BUY" else -1
-    blocks=[]
-    if a.adx<ADX_MIN: blocks.append(f"mercado lateral (ADX {a.adx:.0f} < {ADX_MIN})")
-    if int(a.htf)!=want: blocks.append("timeframe superior não confirma a direcção")
-    if (float(a.ema50)-float(d.ema50.iloc[-6]))*want<=0: blocks.append("EMA50 sem inclinação a favor")
-    if (float(a.pdi)-float(a.mdi))*want<=0: blocks.append("DI contra a direcção")
-    if blocks: return reject(blocks)
-
-    recent=d.iloc[-110:]; fh,fl=fractals(recent)
-    highs=recent.high[fh].tail(8); lows=recent.low[fl].tail(8)
+    if rr is None: rr,out["bt"]=_calibrate(d,(int(d.epoch.iloc[-1]),len(d))) if _cal else (MIN_RR,None)
+    out["rr_used"]=rr
+    recent=d.iloc[-100:]
+    fhm=recent.fh.copy(); flm=recent.fl.copy(); fhm.iloc[-2:]=False; flm.iloc[-2:]=False   # sem olhar para o futuro
+    lows=recent.low[flm].tail(8); highs=recent.high[fhm].tail(8)
     half=max(.12*atr,abs(price)*.00002)
     if side=="BUY":
         anchor=min(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
-        near=[float(x) for x in lows if float(x)<lo]   # fundo estrutural mais próximo abaixo da zona
+        near=[float(x) for x in lows if float(x)<lo]               # fundo estrutural mais próximo
         swinglo=max(near) if near else float(recent.low.tail(20).min())
-        sl=min(swinglo-.25*atr,lo-.8*atr); entry=(lo+hi)/2; risk=entry-sl
-        tp1=entry+rr*risk
+        sl=min(swinglo-.25*atr,lo-.8*atr); entry=(lo+hi)/2
+        sl=max(sl,entry-MAX_RISK_ATR*atr); risk=entry-sl
         hv=sorted(float(x) for x in highs)
-        tp2=next((x for x in hv if x>tp1),None); obstacle=next((x for x in hv if entry<x<tp1),None)
+        tp1=entry+rr*risk
+        obstacle=next((x for x in hv if entry<x<tp1),None)
+        if obstacle is not None and (obstacle-entry)>=risk:         # TP1 antes do obstáculo: acerta mais vezes
+            tp1=obstacle-.1*atr; obstacle=None
+        tp2=next((x for x in hv if x>tp1+.2*atr),None)
+        rr1=(tp1-entry)/risk if risk>0 else None
         rr2=(tp2-entry)/risk if tp2 is not None and risk>0 else None
-        trigger=f"Esperar recuo à zona {f(lo)}–{f(hi)} e fecho de vela novamente comprador."
-        invalid=f"Fecho abaixo de {f(sl)} ou quebra do fundo estrutural."
+        trigger=f"Esperar recuo à zona {lo:.5f}–{hi:.5f} e fecho de vela novamente comprador."
+        invalid=f"Fecho abaixo de {sl:.5f} ou quebra do fundo estrutural."
         valid=sl<lo<hi<tp1
     else:
         anchor=max(price,float(a.ema20)); lo,hi=anchor-half,anchor+half
-        near=[float(x) for x in highs if float(x)>hi]  # topo estrutural mais próximo acima da zona
+        near=[float(x) for x in highs if float(x)>hi]              # topo estrutural mais próximo
         swinghi=min(near) if near else float(recent.high.tail(20).max())
-        sl=max(swinghi+.25*atr,hi+.8*atr); entry=(lo+hi)/2; risk=sl-entry
-        tp1=entry-rr*risk
+        sl=max(swinghi+.25*atr,hi+.8*atr); entry=(lo+hi)/2
+        sl=min(sl,entry+MAX_RISK_ATR*atr); risk=sl-entry
         lv=sorted((float(x) for x in lows),reverse=True)
-        tp2=next((x for x in lv if x<tp1),None); obstacle=next((x for x in lv if tp1<x<entry),None)
+        tp1=entry-rr*risk
+        obstacle=next((x for x in lv if tp1<x<entry),None)
+        if obstacle is not None and (entry-obstacle)>=risk:
+            tp1=obstacle+.1*atr; obstacle=None
+        tp2=next((x for x in lv if x<tp1-.2*atr),None)
+        rr1=(entry-tp1)/risk if risk>0 else None
         rr2=(entry-tp2)/risk if tp2 is not None and risk>0 else None
-        trigger=f"Esperar subida à zona {f(lo)}–{f(hi)} e fecho de vela novamente vendedora."
-        invalid=f"Fecho acima de {f(sl)} ou quebra do topo estrutural."
+        trigger=f"Esperar subida à zona {lo:.5f}–{hi:.5f} e fecho de vela novamente vendedora."
+        invalid=f"Fecho acima de {sl:.5f} ou quebra do topo estrutural."
         valid=tp1<lo<hi<sl
-    if risk<=0 or not valid or not np.isfinite([entry,sl,tp1]).all(): return reject(["níveis inválidos"])
-    bl=[]
-    if risk>MAX_RISK_ATR*atr: bl.append(f"stop demasiado largo ({risk/atr:.1f} ATR)")
-    if obstacle is not None: bl.append(f"obstáculo estrutural antes do TP1 ({f(obstacle)})")
-    if bl: return reject(bl)
-
-    lv=dict(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr,rr1=rr,rr2=rr2,invalid=invalid)
     if min(abs(price-lo),abs(price-hi))>1.25*atr:
-        out.update(lv,state="CENÁRIO EXPIRADO — não entrar; actualizar análise",
-                   trigger="Preço afastado da zona planeada. Esperar nova configuração.",plan_quality="Expirado")
+        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+                   state="CENÁRIO EXPIRADO — não entrar; actualizar análise",trigger="Preço afastado da zona planeada. Esperar nova configuração.",
+                   invalid=invalid,plan_quality="Expirado")
         return out
-    out.update(lv,ok=True,state="ZONA PENDENTE — aguardar activação",trigger=trigger,plan_quality="Plano técnico validado")
+    if not valid or not np.isfinite([entry,sl,tp1,rr1]).all() or risk<=0:
+        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+                   state="Direcção identificada; plano sem níveis válidos",trigger=trigger,invalid=invalid,plan_quality="Rever níveis")
+        return out
+    quality="Plano com obstáculo intermédio" if obstacle is not None else "Plano técnico disponível"
+    out.update(ok=True,lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,
+               state="ZONA PENDENTE — aguardar activação",trigger=trigger,invalid=invalid,plan_quality=quality)
     return out
 
-def calc_stats(R,rr):
-    be=100/(1+rr)
-    if not R: return dict(n=0,wr=0.0,exp=0.0,pf=0.0,dd=0.0,be=be)
-    a=np.array(R,dtype=float); gp=a[a>0].sum(); gl=-a[a<0].sum()
-    pf=min(gp/gl,99.0) if gl>0 else (99.0 if gp>0 else 0.0)
-    eq=np.cumsum(a); dd=float((np.maximum.accumulate(eq)-eq).max())
-    return dict(n=int(len(a)),wr=float((a>0).mean()*100),exp=float(a.mean()),pf=float(pf),dd=dd,be=be)
-
-def backtest(d,rr,start):
-    """Simula o mesmo motor vela a vela, só com dados disponíveis em cada momento.
-    Ordem limite na zona (até MAX_WAIT velas); SL/TP1 pela ordem pessimista (SL primeiro na mesma vela)."""
+def _bt(d,rr,start):
+    """Teste interno: repete o motor vela a vela, só com dados disponíveis em cada momento.
+    Ordem limite na zona; SL primeiro se SL e TP na mesma vela; custo fixo por operação."""
     H,L,C=d.high.values,d.low.values,d.close.values; n=len(d); R=[]; i=start
     while i<n-2:
-        p=plan(d.iloc[:i+1],rr)
+        try: p=plan(d.iloc[:i+1],rr,False)
+        except RuntimeError: i+=1; continue
         if not p["ok"]: i+=1; continue
         buy=p["side"]=="BUY"; e,sl,tp=p["entry"],p["sl"],p["tp1"]; risk=abs(e-sl)
         fill=next((j for j in range(i+1,min(i+1+MAX_WAIT,n)) if (L[j]<=e if buy else H[j]>=e)),None)
         if fill is None: i+=1; continue
         r=None; end=min(fill+MAX_HOLD,n); k=fill
         for k in range(fill,end):
-            hit_sl=L[k]<=sl if buy else H[k]>=sl
-            hit_tp=H[k]>=tp if buy else L[k]<=tp
-            if hit_sl: r=-1.0; break
-            if k>fill and hit_tp: r=float(rr); break   # na vela de entrada o TP não conta (ordem desconhecida)
+            if (L[k]<=sl if buy else H[k]>=sl): r=-1.0; break
+            if k>fill and (H[k]>=tp if buy else L[k]<=tp): r=abs(tp-e)/risk; break
         if r is None:
             k=end-1; r=((C[k]-e) if buy else (e-C[k]))/risk
         R.append(r-COST_R); i=k+1
-    return calc_stats(R,rr)
+    if not R: return dict(n=0,wr=0.0,exp=0.0)
+    a=np.array(R); return dict(n=int(len(a)),wr=float((a>0).mean()*100),exp=float(a.mean()))
 
 @st.cache_data(ttl=1800,show_spinner=False)
-def run_bt(_d,sym,gran,last_epoch,rr):
-    start=max(150,60*HTF_K[gran])
-    if len(_d)<start+60: return calc_stats([],rr)
-    return backtest(_d,rr,start)
-
-def gate(p,s,on):
-    """Só deixa passar sinais em activos/timeframes onde a estratégia teve vantagem recente."""
-    if s["n"]<MIN_TRADES: g="insuficiente"
-    elif s["exp"]>MIN_EXP: g="ok"
-    else: g="negativo"
-    p["gate"]=g
-    if on and g!="ok" and p["side"]!="AGUARDAR":
-        msg=(f"Bloqueado: histórico recente sem vantagem neste activo/timeframe (expectativa {s['exp']:+.2f} R)."
-             if g=="negativo" else f"Bloqueado: amostra histórica insuficiente ({s['n']} operações; mínimo {MIN_TRADES}).")
-        p.update(side="AGUARDAR",ok=False,state=msg,plan_quality="Sem plano",lo=None,hi=None,entry=None,sl=None,tp=None,
-                 tp1=None,tp2=None,rr=None,rr1=None,rr2=None,obstacle=None)
+def _calibrate(_d,key):
+    """Escolhe o RR com melhor expectativa histórica neste activo/timeframe."""
+    start=max(150,60*HTF_K[_gran(_d)])
+    if len(_d)<start+60: return MIN_RR,None
+    res={r:_bt(_d,r,start) for r in RR_GRID}
+    valid=[r for r in RR_GRID if res[r]["n"]>=MIN_TRADES]
+    rr=max(valid,key=lambda r:res[r]["exp"]) if valid else MIN_RR
+    return rr,dict(res[rr])
 
 def comment_image(img,meta,p,model):
     key=os.getenv("OPENROUTER_API_KEY","").strip()
@@ -280,6 +260,8 @@ def comment_image(img,meta,p,model):
         r.raise_for_status(); c=r.json()["choices"][0]["message"]["content"]
         return " ".join(x.get("text","") for x in c if isinstance(x,dict)) if isinstance(c,list) else str(c)
     except Exception: return "Comentário visual indisponível; os níveis técnicos não foram alterados."
+
+def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 
 st.markdown(f'<div class="hero"><h1 class="brand">🦁 DonCullerTrade47</h1><div class="tagline">IA Trading Chart Analyzer</div><div class="small ai-accent">{VERSION} · ANÁLISE TÉCNICA</div></div>',unsafe_allow_html=True)
 try:
@@ -296,15 +278,13 @@ try:
         item=next(x for x in opts if label(x)==chosen)
         platform=st.selectbox("Plataforma do gráfico",["Deriv MT5","MT5 de outro broker","cTrader","TradingView","Outra"])
         tf=st.selectbox("Timeframe",list(TF),index=1)
-        rr=st.slider("Rácio risco:retorno do TP1",1.0,3.0,DEFAULT_RR,0.1,help="Menor RR = TP1 mais perto = mais vitórias, mas cada vitória rende menos. O teste histórico mostra o efeito real.")
-        use_gate=st.checkbox("Exigir vantagem histórica (recomendado)",True,help="Só mostra sinal se o teste recente da estratégia neste activo/timeframe tiver expectativa positiva.")
         model=st.text_input("Modelo OpenRouter",MODEL)
         st.caption("A lista inclui todos os instrumentos devolvidos pela Deriv; não inventa pares ou símbolos indisponíveis.")
 except Exception as e:
     st.error(f"Não foi possível obter os instrumentos Deriv: {e}"); st.stop()
 
 st.subheader("Gráfico para análise")
-upload=st.file_uploader("Carrega o screenshot do gráfico",type=["png","jpg","jpeg","webp"],key="v18_upload")
+upload=st.file_uploader("Carrega o screenshot do gráfico",type=["png","jpg","jpeg","webp"],key="v17_upload")
 img=None
 if upload:
     try:
@@ -317,29 +297,26 @@ if run:
     if img is None: st.warning("Carrega primeiro o screenshot.")
     else:
         try:
-            sym=item.get("underlying_symbol") or item.get("symbol"); gran=TF[tf]
-            with st.spinner("A obter velas, aplicar filtros e testar a estratégia no histórico (alguns segundos)..."):
-                d,age=candles(sym,gran); d=indicators(d,gran); p=plan(d,float(rr))
-                stats=run_bt(d,sym,gran,int(d.epoch.iloc[-1]),float(rr))
-                gate(p,stats,use_gate)
+            sym=item.get("underlying_symbol") or item.get("symbol")
+            with st.spinner("A obter velas fechadas, a calibrar e a validar os níveis (alguns segundos)..."):
+                d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d)
                 meta={"platform":platform,"display":chosen,"tf":tf}
                 visual=comment_image(img,meta,p,model.strip())
-                st.session_state["v18"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual,"stats":stats,"rr":float(rr),"nbars":len(d)}
+                st.session_state["v17"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual}
         except Exception as e:
-            st.session_state.pop("v18",None); st.error(str(e))
+            st.session_state.pop("v17",None); st.error(str(e))
 
-result=st.session_state.get("v18")
+result=st.session_state.get("v17")
 if result:
-    p=result["p"]; s=result["stats"]
+    p=result["p"]
     final_class={"BUY":"final-buy","SELL":"final-sell","AGUARDAR":"final-wait"}[p["side"]]
     buy_line=f'<div class="signal-row"><span class="signal-buy">▲ BUY</span><span class="signal-buy">{p["buy"]} pontos</span></div>'
     sell_line=f'<div class="signal-row"><span class="signal-sell">▼ SELL</span><span class="signal-sell">{p["sell"]} pontos</span></div>'
     wait_line='<div class="signal-row"><span class="signal-wait">Ⅱ AGUARDAR</span><span class="signal-wait">Sem direcção validada</span></div>'
-    why=f'<p class="small" style="text-align:center;margin-top:10px">{escape(p["state"])}</p>' if p["side"]=="AGUARDAR" else ""
     if p["entry"] is None:
-        levels=f'<div class="plan-status">SEM ENTRADA OPERACIONAL</div><p class="small">{escape(p["state"])}</p>'
+        levels='<div class="plan-status">SEM ENTRADA OPERACIONAL</div><p>Não existem níveis válidos para apresentar neste momento.</p>'
     else:
-        entry_status="EXPIRADO — não entrar" if p["plan_quality"]=="Expirado" else "PENDENTE — aguardar activação"
+        entry_status="EXPIRADO — não entrar" if p["plan_quality"]=="Expirado" else ("PENDENTE — aguardar activação" if "PENDENTE" in p["state"] else p["plan_quality"])
         levels=f'''<div class="plan-status">{escape(entry_status)}</div>
         <div class="level"><b>Entrada de referência</b><span class="entry-value">{f(p['entry'])}</span></div>
         <div class="level"><b>Stop Loss (SL)</b><span class="sl-value">{f(p['sl'])}</span></div>
@@ -352,34 +329,24 @@ if result:
         st.markdown(f'''<div class="result-card"><div class="card-title">RESULTADO DAS ANÁLISES</div>
         {buy_line}{sell_line}{wait_line}
         <div class="final-signal">DECISÃO FINAL<br><span class="{final_class}">{p["side"]}</span></div>
-        {why}
         <p class="small" style="text-align:center;margin-top:12px">Força técnica: BUY {p["buy"]} · SELL {p["sell"]} — pontuação, não probabilidade.</p>
         </div>''',unsafe_allow_html=True)
     with right:
         st.markdown(f'''<div class="result-card"><div class="card-title">ENTRADA · STOP LOSS · TAKE PROFIT</div>
         {levels}</div>''',unsafe_allow_html=True)
-
-    st.markdown("**Teste histórico da estratégia (mesmo activo e timeframe)**")
-    c1,c2,c3,c4=st.columns(4)
-    c1.metric("Operações",s["n"])
-    c2.metric("Win rate",f'{s["wr"]:.0f}%',f'{s["wr"]-s["be"]:+.0f} pp vs breakeven ({s["be"]:.0f}%)')
-    c3.metric("Expectativa",f'{s["exp"]:+.2f} R')
-    c4.metric("Profit factor",f'{s["pf"]:.2f}')
-    st.caption(f"{result['nbars']} velas fechadas · custo {COST_R} R/operação · pior sequência {s['dd']:.1f} R · TP1 a {result['rr']:.1f}R. "
-               "Resultado passado não garante resultado futuro; é um filtro, não uma promessa.")
-
     with st.expander("Detalhes técnicos da análise",expanded=False):
-        htf={1:"alta",-1:"baixa",0:"neutra"}[p["htf"]]
         st.write(f"**Activo:** {result['meta']['display']} · **Timeframe:** {result['meta']['tf']} · **Fonte:** Deriv OHLC ({result['sym']})")
         st.write(f"**Último fecho confirmado:** {f(p['price'])}")
         st.write(f"**RSI:** {p['rsi']:.1f} | **EMA20:** {f(p['ema20'])} | **EMA50:** {f(p['ema50'])}")
         st.write(f"**MACD:** {f(p['macd'])} | **Sinal:** {f(p['macds'])} | **ATR:** {f(p['atr'])}")
-        st.write(f"**ADX:** {p['adx']:.1f} (mínimo {ADX_MIN}) | **Tendência TF superior:** {htf}")
+        st.write(f"**ADX:** {p['adx']:.1f} | **Tendência TF superior:** {({1:'alta',-1:'baixa',0:'neutra'})[p['htf']]}")
         st.write("**Evidências BUY:** "+("; ".join(p["br"]) or "Sem confirmação."))
         st.write("**Evidências SELL:** "+("; ".join(p["sr"]) or "Sem confirmação."))
-        if p["blocks"]: st.write("**Filtros que bloquearam:** "+"; ".join(p["blocks"]))
         st.write("**Activação:** "+p["trigger"])
         st.write("**Invalidação:** "+p["invalid"])
+        if p["bt"]: st.write(f"**Teste histórico interno (RR {p['rr_used']:.2f}):** {p['bt']['n']} operações · win rate {p['bt']['wr']:.0f}% · expectativa {p['bt']['exp']:+.2f} R. Passado não garante futuro.")
+        if p["obstacle"] is not None: st.warning(f"Obstáculo estrutural antes do TP1: {f(p['obstacle'])}. Pode travar ou inverter o movimento.")
+        else: st.write("**Obstáculo estrutural antes do TP1:** tratado no TP1 ou não detectado nos fractais recentes.")
         st.markdown("**Comentário visual**")
         st.write(result["visual"])
         st.caption(f"Última vela fechada: {datetime.fromtimestamp(result['epoch'],timezone.utc):%Y-%m-%d %H:%M UTC} · idade {int(result['age'])} s.")
@@ -387,4 +354,4 @@ else:
     st.info("Depois de escolher o activo e o timeframe na barra lateral e carregar o screenshot, toca em ANALISAR GRÁFICO.")
 
 st.divider()
-st.markdown('<div class="small">DonCullerTrade47 separa direcção do sinal e qualidade do plano. Os sinais passam por filtros (ADX, tendência do timeframe superior, inclinação da EMA50, DI, stop máximo e obstáculos) e só são mostrados se o teste histórico recente do activo/timeframe tiver expectativa positiva. TP1 é projecção matemática ao RR escolhido; TP2 depende de fractal estrutural válido. O backtest é simplificado (ordem limite na zona, SL primeiro na mesma vela, custo fixo) e não garante resultados futuros. Não guarda histórico. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
+st.markdown('<div class="small">DonCullerTrade47 separa direcção do sinal e qualidade do plano. A direcção exige confirmação do timeframe superior, ADX/DI e inclinação da EMA50. O SL usa o swing mais próximo (máx. 3 ATR); o TP1 usa o RR que melhor resultou no histórico deste activo/timeframe e fica antes do primeiro obstáculo estrutural; TP2 depende de fractal estrutural válido. Não guarda histórico. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. Nenhum método garante que o mercado alcance o alvo. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
