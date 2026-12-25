@@ -6,19 +6,22 @@ import os
 import json
 import time
 import sqlite3
+import base64
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 import websocket
+import requests
 import plotly.graph_objects as go
 
 APP_NAME = "DonCuller-Trader47"
 PRODUCT_NAME = "IA Trading Chart Analyzer"
 VERSION = "V1.0"
-DERIV_APP_ID = os.getenv("DERIV_APP_ID", "1089").strip()
-DERIV_WS = os.getenv("DERIV_WS_URL", f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}").strip()
+DERIV_WS = os.getenv("DERIV_WS_URL", "wss://api.derivws.com/trading/v1/options/ws/public").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL", "nvidia/nemotron-3.5-super-vl:free").strip()
 DB_PATH = os.getenv("DONCULLER_DB_PATH", "donculler_trades.sqlite3")
 TIMEFRAMES = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
 MIN_CANDLES = 220
@@ -40,17 +43,23 @@ div.stButton>button{min-height:43px;font-weight:800;border-radius:9px}
 
 
 def deriv_request(payload, timeout=25, retries=2):
-    """Pedido WebSocket isolado, com req_id único, timeout e repetição limitada."""
+    """Pedido público à Deriv, correlacionado por req_id e com repetição limitada."""
     last_error = None
+    expected = next(iter(payload), None)
+    if not expected:
+        raise ValueError("Pedido Deriv vazio.")
+
     for attempt in range(retries + 1):
         ws = None
         req_id = int(time.time_ns() % 2_000_000_000)
         request = {**payload, "req_id": req_id}
-        expected = next((k for k in payload if k not in ("req_id",)), None)
         try:
-            ws = websocket.create_connection(DERIV_WS, timeout=timeout, enable_multithread=False)
+            ws = websocket.create_connection(
+                DERIV_WS, timeout=timeout, enable_multithread=False
+            )
             ws.send(json.dumps(request))
             deadline = time.time() + timeout
+
             while time.time() < deadline:
                 try:
                     raw = ws.recv()
@@ -58,19 +67,44 @@ def deriv_request(payload, timeout=25, retries=2):
                     continue
                 if not raw:
                     continue
+
                 msg = json.loads(raw)
-                if msg.get("req_id") not in (None, req_id):
+                # Ignora mensagens de outros pedidos ou sem correlação.
+                if msg.get("req_id") != req_id:
                     continue
+
                 if msg.get("error"):
                     err = msg["error"]
-                    raise RuntimeError(f"Deriv: {err.get('code', 'API_ERROR')} — {err.get('message', 'pedido recusado')}")
-                if msg.get("msg_type") == expected or (expected in msg and msg.get("req_id") == req_id):
+                    raise RuntimeError(
+                        f"Deriv: {err.get('code', 'API_ERROR')} — "
+                        f"{err.get('message', 'pedido recusado')}"
+                    )
+
+                if msg.get("msg_type") == expected or expected in msg:
                     return msg
-            raise RuntimeError(f"Tempo limite: a Deriv não respondeu a '{expected}'.")
+
+            raise RuntimeError(
+                f"Tempo limite: a Deriv não respondeu ao pedido '{expected}' "
+                f"com req_id={req_id}."
+            )
+
         except RuntimeError:
             raise
+        except websocket.WebSocketBadStatusException as exc:
+            status = getattr(exc, "status_code", None)
+            detail = str(exc)
+            if status == 530 or "1016" in detail:
+                last_error = (
+                    "HTTP 530 / Cloudflare 1016: o endpoint público da Deriv "
+                    "não conseguiu resolver o servidor de origem. Não é um erro "
+                    "dos indicadores nem da estratégia."
+                )
+            else:
+                last_error = f"Handshake WebSocket recusado: {detail}"
+            if attempt < retries:
+                time.sleep(attempt + 1)
         except (websocket.WebSocketException, OSError, ValueError) as exc:
-            last_error = exc
+            last_error = str(exc)
             if attempt < retries:
                 time.sleep(attempt + 1)
         finally:
@@ -79,6 +113,7 @@ def deriv_request(payload, timeout=25, retries=2):
                     ws.close()
                 except Exception:
                     pass
+
     raise RuntimeError(f"Falha de ligação à Deriv: {last_error}")
 
 
@@ -350,92 +385,212 @@ def draw_chart(m5, plan):
     st.plotly_chart(fig, use_container_width=True)
 
 
+def analyse_screenshot(image_bytes, mime_type):
+    """Analisa um screenshot com modelo visual; não inventa preços invisíveis."""
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError(
+            "Falta configurar OPENROUTER_API_KEY no Render. "
+            "O carregamento da imagem funciona, mas a análise visual precisa dessa chave."
+        )
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    prompt = (
+        "És um analista técnico profissional de índices sintéticos da Deriv. "
+        "Analisa apenas o que está realmente visível no screenshot. "
+        "Não inventes preços, indicadores, timeframe, activo ou níveis que não estejam legíveis. "
+        "Identifica, se visíveis: activo, timeframe, tendência, estrutura de mercado, "
+        "suporte/resistência, price action, médias e RSI/MACD. "
+        "Dá uma conclusão BUY, SELL ou AGUARDAR. "
+        "Só apresenta entrada, stop loss e take profits quando os preços e a estrutura "
+        "forem suficientemente legíveis; caso contrário escreve 'Indeterminável pela imagem'. "
+        "Não trates pontuação como probabilidade de vitória. "
+        "Responde em português, de forma concisa, usando exactamente estas secções: "
+        "ACTIVO/TIMEFRAME; DIRECÇÃO; ESTRUTURA; FLUXO; GATILHO; SINAL; "
+        "ENTRADA; STOP LOSS; TP1; TP2; JUSTIFICAÇÃO; LIMITAÇÕES."
+    )
+    payload = {
+        "model": VISION_MODEL,
+        "temperature": 0.1,
+        "max_tokens": 1200,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:{mime_type};base64,{encoded}"
+                }}
+            ]
+        }]
+    }
+    response = requests.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://doncullertrade47.onrender.com",
+            "X-Title": f"{APP_NAME} {VERSION}"
+        },
+        json=payload,
+        timeout=(20, 150)
+    )
+    if response.status_code >= 400:
+        detail = response.text[:700]
+        raise RuntimeError(f"OpenRouter respondeu HTTP {response.status_code}: {detail}")
+    data = response.json()
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("A resposta do modelo visual veio num formato inesperado.")
+
+
 def main():
     st.markdown(f'<div class="hero"><h1>🦁 {APP_NAME}</h1><p>{PRODUCT_NAME} · {VERSION} · ÍNDICES SINTÉTICOS</p></div>', unsafe_allow_html=True)
-    st.caption("Análise multi-timeframe: H4 Direcção → H1 Estrutura → M15 Fluxo → M5 Entrada. Apenas análise; não envia ordens ao MT5.")
+    st.caption("Duas formas de análise: dados de mercado da Deriv e screenshot do MT5/TradingView. "
+               "H4 Direcção → H1 Estrutura → M15 Fluxo → M5 Entrada. Não envia ordens.")
+
     init_db()
+
+    # A área principal nunca deve desaparecer só porque a Deriv está indisponível.
+    st.subheader("Análise por screenshot")
+    st.write("Carrega uma imagem nítida do gráfico do MT5 ou TradingView. "
+             "A análise visual funciona independentemente da ligação de instrumentos da Deriv.")
+    uploaded = st.file_uploader(
+        "Carregar screenshot do gráfico",
+        type=["png", "jpg", "jpeg", "webp"],
+        key="chart_screenshot"
+    )
+    if uploaded is not None:
+        st.image(uploaded, caption="Screenshot carregado", use_container_width=True)
+        if st.button("Analisar screenshot", type="primary", key="analyse_image"):
+            try:
+                with st.spinner("A analisar a imagem..."):
+                    st.session_state.screenshot_analysis = analyse_screenshot(
+                        uploaded.getvalue(), uploaded.type or "image/png"
+                    )
+            except Exception as exc:
+                st.error(f"Não foi possível analisar o screenshot: {exc}")
+        if st.session_state.get("screenshot_analysis"):
+            st.markdown("#### Resultado da análise visual")
+            st.write(st.session_state.screenshot_analysis)
+    st.divider()
+
+    # A Deriv é opcional para que o modo screenshot continue acessível.
+    st.subheader("Análise automática com dados da Deriv")
+    instruments = []
+    connection_error = None
     with st.sidebar:
         st.header("Mercado")
         if st.button("↻ Actualizar instrumentos", use_container_width=True):
             get_active_symbols.clear()
         try:
             all_items = get_active_symbols()
+            instruments = [
+                x for x in all_items
+                if is_synthetic(x) and instrument_family(x) and instrument_symbol(x)
+            ]
+            unique = {instrument_symbol(x): x for x in instruments}
+            instruments = sorted(
+                unique.values(),
+                key=lambda x: (instrument_family(x), instrument_label(x).lower())
+            )
+            if not instruments:
+                connection_error = "A Deriv respondeu, mas não foram reconhecidos índices sintéticos."
         except Exception as exc:
-            st.error(str(exc))
-            st.info("Confirma a Internet e tenta novamente.")
-            st.stop()
-        instruments = [x for x in all_items if is_synthetic(x) and instrument_family(x) and instrument_symbol(x)]
-        # Remove duplicados por símbolo e ordena por família/nome.
-        unique = {instrument_symbol(x): x for x in instruments}
-        instruments = sorted(unique.values(), key=lambda x: (instrument_family(x), instrument_label(x).lower()))
-        if not instruments:
-            st.error("Não foram encontrados índices sintéticos reconhecidos na resposta da Deriv.")
-            with st.expander("Diagnóstico dos metadados recebidos"):
-                st.json(all_items[:8])
-            st.stop()
-        families = list(dict.fromkeys(instrument_family(x) for x in instruments))
-        family = st.selectbox("Família", families)
-        choices = [x for x in instruments if instrument_family(x) == family]
-        selected = st.selectbox("Activo", choices, format_func=instrument_label)
-        symbol = instrument_symbol(selected)
-        st.divider()
-        rr = st.selectbox("Risco/retorno TP1", [1.5, 2.0, 2.5], index=1, format_func=lambda x: f"1:{x:.1f}")
-        max_sl_atr = st.selectbox("Stop máximo", [2.0, 2.5, 3.0], index=2, format_func=lambda x: f"{x:.1f} ATR")
-        st.caption("Timeframes fixos: H4 / H1 / M15 / M5")
-    c1, c2 = st.columns([1, 3])
-    with c1:
-        run = st.button("🦁 ANALISAR MERCADO", type="primary", use_container_width=True)
-    with c2:
-        st.caption(f"Instrumento seleccionado: {instrument_label(selected)}")
-    if run:
-        try:
-            with st.spinner("A analisar H4, H1, M15 e M5 com velas fechadas..."):
-                st.session_state.analysis = {**analyse_four_timeframes(symbol, rr, max_sl_atr),
-                                            "symbol": symbol, "asset": instrument_label(selected)}
-        except Exception as exc:
-            st.session_state.pop("analysis", None)
-            st.error(f"Análise não concluída: {exc}")
-    result = st.session_state.get("analysis")
-    if result and result["symbol"] != symbol:
-        result = None
-    if result:
-        p = result["plan"]
-        side = result["side"]
-        css = {"BUY": "buy", "SELL": "sell", "AGUARDAR": "wait"}[side]
-        st.markdown(f'<div class="signal {css}">{side}</div>', unsafe_allow_html=True)
-        st.caption(f"{result['asset']} · analisado em {result['analysed_at']:%d/%m/%Y %H:%M:%S UTC}")
-        st.subheader("Leitura profissional do mercado")
-        cols = st.columns(4)
-        for col, tf, title, value in zip(cols, ("H4", "H1", "M15", "M5"),
-                                         ("DIRECÇÃO", "ESTRUTURA", "FLUXO", "ENTRADA"),
-                                         (result["direction"], result["structure"], result["flow"], "GATILHO CONFIRMADO" if side != "AGUARDAR" else "SEM GATILHO")):
-            col.metric(f"{tf} · {title}", value)
-        st.subheader("Plano de operação")
-        if p:
-            cols = st.columns(5)
-            for col, label, value in zip(cols, ("Entrada M5", "Stop Loss", "Take Profit 1", "Take Profit 2", "Risco (ATR)"),
-                                         (fmt_price(p["entry"]), fmt_price(p["sl"]), fmt_price(p["tp1"]), fmt_price(p["tp2"]), f"{p['risk_atr']:.2f}")):
-                col.metric(label, value)
-            st.info(result["plan_note"])
+            connection_error = str(exc)
+
+        if connection_error:
+            st.error(f"Dados da Deriv indisponíveis: {connection_error}")
+            st.caption("Podes continuar a usar o carregamento de screenshots acima. Endpoint: " + DERIV_WS)
         else:
-            st.warning(result["plan_note"])
-        with st.expander("Confirmações e diagnóstico por timeframe", expanded=True):
-            for note in result["notes"]:
-                st.write("• " + note)
-            st.write(f"Pontuação de confluência — BUY: {result['buy_score']} | SELL: {result['sell_score']}. Não representa probabilidade de vitória.")
-            st.write("Idade das últimas velas fechadas: " + " · ".join(f"{tf}: {int(age)}s" for tf, age in result["ages"].items()))
-        draw_chart(result["frames"]["M5"], p)
-        if p:
-            st.subheader("Registar operação executada no MT5")
-            with st.form("trade_result", clear_on_submit=True):
-                outcome = st.selectbox("Resultado", ["WIN", "LOSS", "CANCELADA"])
-                notes = st.text_input("Notas (opcional)")
-                save = st.form_submit_button("Guardar no diário")
-                if save:
-                    save_trade(result["asset"], symbol, side, p, outcome, notes)
-                    st.success("Operação guardada na base de dados local.")
-        else:
-            st.caption("O diário só permite registar uma operação quando existe BUY/SELL e plano válido.")
+            st.success(f"Deriv respondeu à API pública · {len(instruments)} instrumentos reconhecidos")
+            families = list(dict.fromkeys(instrument_family(x) for x in instruments))
+            family = st.selectbox("Família", families)
+            choices = [x for x in instruments if instrument_family(x) == family]
+            selected = st.selectbox("Activo", choices, format_func=instrument_label)
+            symbol = instrument_symbol(selected)
+            st.divider()
+            rr = st.selectbox("Risco/retorno TP1", [1.5, 2.0, 2.5], index=1,
+                              format_func=lambda x: f"1:{x:.1f}")
+            max_sl_atr = st.selectbox("Stop máximo", [2.0, 2.5, 3.0], index=2,
+                                      format_func=lambda x: f"{x:.1f} ATR")
+            st.caption("Timeframes fixos: H4 / H1 / M15 / M5")
+
+    if not instruments:
+        st.info("A análise automática ficará disponível quando a ligação à Deriv for restabelecida. "
+                "O modo screenshot continua disponível.")
+        symbol = None
+        selected = None
+        rr, max_sl_atr = 2.0, 3.0
+
+    if instruments:
+        c1, c2 = st.columns([1, 3])
+        with c1:
+            run = st.button("🦁 ANALISAR MERCADO", type="primary", use_container_width=True)
+        with c2:
+            st.caption(f"Instrumento seleccionado: {instrument_label(selected)}")
+        if run:
+            try:
+                with st.spinner("A analisar H4, H1, M15 e M5 com velas fechadas..."):
+                    st.session_state.analysis = {
+                        **analyse_four_timeframes(symbol, rr, max_sl_atr),
+                        "symbol": symbol, "asset": instrument_label(selected)
+                    }
+            except Exception as exc:
+                st.session_state.pop("analysis", None)
+                st.error(f"Análise não concluída: {exc}")
+
+        result = st.session_state.get("analysis")
+        if result and result["symbol"] != symbol:
+            result = None
+        if result:
+            p = result["plan"]
+            side = result["side"]
+            css = {"BUY": "buy", "SELL": "sell", "AGUARDAR": "wait"}[side]
+            st.markdown(f'<div class="signal {css}">{side}</div>', unsafe_allow_html=True)
+            st.caption(f"{result['asset']} · analisado em {result['analysed_at']:%d/%m/%Y %H:%M:%S UTC}")
+            st.subheader("Leitura profissional do mercado")
+            cols = st.columns(4)
+            for col, tf, title, value in zip(
+                cols, ("H4", "H1", "M15", "M5"),
+                ("DIRECÇÃO", "ESTRUTURA", "FLUXO", "ENTRADA"),
+                (result["direction"], result["structure"], result["flow"],
+                 "GATILHO CONFIRMADO" if side != "AGUARDAR" else "SEM GATILHO")
+            ):
+                col.metric(f"{tf} · {title}", value)
+            st.subheader("Plano de operação")
+            if p:
+                cols = st.columns(5)
+                for col, label, value in zip(
+                    cols, ("Entrada M5", "Stop Loss", "Take Profit 1", "Take Profit 2", "Risco (ATR)"),
+                    (fmt_price(p["entry"]), fmt_price(p["sl"]), fmt_price(p["tp1"]),
+                     fmt_price(p["tp2"]), f"{p['risk_atr']:.2f}")
+                ):
+                    col.metric(label, value)
+                st.info(result["plan_note"])
+            else:
+                st.warning(result["plan_note"])
+            with st.expander("Confirmações e diagnóstico por timeframe", expanded=True):
+                for note in result["notes"]:
+                    st.write("• " + note)
+                st.write(
+                    f"Pontuação de confluência — BUY: {result['buy_score']} | "
+                    f"SELL: {result['sell_score']}. Não representa probabilidade de vitória."
+                )
+                st.write("Idade das últimas velas fechadas: " + " · ".join(
+                    f"{tf}: {int(age)}s" for tf, age in result["ages"].items()
+                ))
+            draw_chart(result["frames"]["M5"], p)
+            if p:
+                st.subheader("Registar operação executada no MT5")
+                with st.form("trade_result", clear_on_submit=True):
+                    outcome = st.selectbox("Resultado", ["WIN", "LOSS", "CANCELADA"])
+                    notes = st.text_input("Notas (opcional)")
+                    save = st.form_submit_button("Guardar no diário")
+                    if save:
+                        save_trade(result["asset"], symbol, side, p, outcome, notes)
+                        st.success("Operação guardada na base de dados local.")
+            else:
+                st.caption("O diário só permite registar uma operação quando existe BUY/SELL e plano válido.")
+
     st.divider()
     st.subheader("Diário de operações")
     try:
@@ -451,13 +606,24 @@ def main():
             cols[0].metric("WIN", wins)
             cols[1].metric("LOSS", losses)
             cols[2].metric("CANCELADAS", cancelled)
-            cols[3].metric("Taxa de acerto", f"{wins/len(completed):.1%}" if len(completed) else "—")
+            cols[3].metric(
+                "Taxa de acerto",
+                f"{wins/len(completed):.1%}" if len(completed) else "—"
+            )
             st.dataframe(log, use_container_width=True, hide_index=True)
-            st.download_button("⬇️ Exportar diário CSV", log.to_csv(index=False).encode("utf-8-sig"),
-                               "DonCuller-Trader47_diario.csv", "text/csv")
+            st.download_button(
+                "⬇️ Exportar diário CSV",
+                log.to_csv(index=False).encode("utf-8-sig"),
+                "DonCuller-Trader47_diario.csv", "text/csv"
+            )
     except Exception as exc:
         st.error(f"Não foi possível carregar o diário: {exc}")
-    st.caption("A pontuação mede confluência técnica, não taxa de vitória. A base SQLite guarda os registos no disco disponível ao serviço; no Render, configura um Persistent Disk para manter os dados após reinícios/deploys.")
+
+    st.caption(
+        "A pontuação mede confluência técnica, não taxa de vitória. "
+        "Para preservar o diário entre reinícios no Render, configura um Persistent Disk "
+        "e define DONCULLER_DB_PATH para um caminho dentro desse disco."
+    )
 
 
 if __name__ == "__main__":
