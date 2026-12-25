@@ -1,568 +1,464 @@
-import os, json, time, re, base64
-from io import BytesIO
+"""DonCuller-Trader47 | IA Trading Chart Analyzer V1.0
+Análise multi-timeframe de índices sintéticos Deriv. Não executa ordens.
+Fluxo profissional: H4 Direcção -> H1 Estrutura -> M15 Fluxo -> M5 Entrada.
+"""
+import os
+import json
+import time
+import sqlite3
 from datetime import datetime, timezone
-from html import escape
-import requests, numpy as np, pandas as pd, streamlit as st, websocket
-from PIL import Image, ImageOps, UnidentifiedImageError
 
-APP="DONCULLER-TRADE47"; VERSION="V19.0 SMART ENTRY"
-WS=os.getenv("DERIV_WS_URL","wss://api.derivws.com/trading/v1/options/ws/public")
-OR_URL="https://openrouter.ai/api/v1/chat/completions"
-MODEL=os.getenv("OPENROUTER_MODEL","nvidia/nemotron-3.5-super-vl:free").strip()
-TF={"M1":60,"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400,"D1":86400}
-MIN_RR=1.5                      # RR base (a IA calibra o melhor RR por activo/timeframe)
-RR_GRID=(1.0,1.25,1.5,2.0)      # RR testados internamente
-ADX_MIN=20                      # força de tendência mínima para pontuar
-MAX_RISK_ATR=3.0                # SL nunca mais longe do que isto (em ATR)
-HTF_K={60:5,300:3,900:4,1800:2,3600:4,14400:6,86400:5}  # timeframe superior = base x K
-MAX_WAIT=6; MAX_HOLD=40; COST_R=0.05; MIN_TRADES=15     # parâmetros do teste interno
+import numpy as np
+import pandas as pd
+import streamlit as st
+import websocket
+import plotly.graph_objects as go
 
-st.set_page_config(page_title=APP,page_icon="🦁",layout="wide")
-st.markdown("""<style>
-.stApp{background:#070b1b;color:#f4f6fb}
-section[data-testid="stSidebar"]{background:#0b1b2d}
-.hero{background:linear-gradient(110deg,#080b20,#10102d 55%,#080b20);border:1px solid #6d28d9;border-radius:18px;padding:22px 18px;text-align:center;box-shadow:0 0 24px #7c3aed55;margin-bottom:18px}
-.brand{font-size:clamp(30px,5vw,48px);font-weight:900;color:#fff;text-shadow:3px 4px 0 #050505,0 0 14px #8b5cf6;letter-spacing:.5px;margin:0}
-.tagline{font-size:14px;font-weight:800;color:#fff;text-shadow:2px 2px 2px #000;letter-spacing:1.4px;margin-top:3px}
-.ai-accent{color:#c084fc}
-.result-card{background:linear-gradient(145deg,#0a1329,#11102c);border:1px solid #8b5cf6;border-radius:16px;padding:18px;min-height:340px;box-shadow:0 0 18px #7c3aed33}
-.card-title{font-size:19px;font-weight:900;color:#fff;text-shadow:2px 2px 2px #000;text-align:center;border-bottom:1px solid #55418a;padding-bottom:12px;margin-bottom:14px;letter-spacing:.5px}
-.signal-row{display:flex;align-items:center;justify-content:space-between;padding:12px 10px;border:1px solid #303a61;border-radius:11px;margin:9px 0;background:#080f22;font-size:20px;font-weight:900}
-.signal-buy{color:#25d887}.signal-sell{color:#ff6874}.signal-wait{color:#ffc857}
-.final-signal{margin-top:14px;border:1px solid #8b5cf6;border-radius:12px;background:linear-gradient(100deg,#24105b,#11152e);padding:13px;text-align:center;font-size:25px;font-weight:950;color:#fff;text-shadow:2px 2px 2px #000}
-.final-buy{color:#25d887}.final-sell{color:#ff6874}.final-wait{color:#ffc857}
-.plan-status{background:#21154a;border:1px solid #8b5cf6;border-radius:10px;padding:10px;text-align:center;color:#e9d5ff;font-weight:800;margin-bottom:13px}
-.level{display:flex;justify-content:space-between;gap:12px;padding:11px 4px;border-bottom:1px solid #293451;font-size:16px}
-.level b{color:#fff}.level span{font-weight:800;text-align:right;overflow-wrap:anywhere}
-.entry-value{color:#67e8f9}.sl-value{color:#ff6874}.tp-value{color:#25d887}
-.zone{background:#17133a;border:1px solid #6d28d9;border-radius:10px;padding:12px;margin-top:13px;color:#eee;text-align:center;font-weight:750}
-.small{color:#9fb3c8;font-size:13px}
-div.stButton>button{background:#6d28d9;color:white;border:1px solid #a78bfa;font-weight:800;min-height:46px}
-div.stButton>button:hover{background:#7c3aed;color:white;border-color:#c4b5fd}
-</style>""",unsafe_allow_html=True)
+APP_NAME = "DonCuller-Trader47"
+PRODUCT_NAME = "IA Trading Chart Analyzer"
+VERSION = "V1.0"
+DERIV_APP_ID = os.getenv("DERIV_APP_ID", "1089").strip()
+DERIV_WS = os.getenv("DERIV_WS_URL", f"wss://ws.derivws.com/websockets/v3?app_id={DERIV_APP_ID}").strip()
+DB_PATH = os.getenv("DONCULLER_DB_PATH", "donculler_trades.sqlite3")
+TIMEFRAMES = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400}
+MIN_CANDLES = 220
+ADX_TREND = 18
 
-def deriv(payload,timeout=20):
-    ws=None
-    try:
-        ws=websocket.create_connection(WS,timeout=timeout,enable_multithread=False)
-        ws.send(json.dumps(payload)); end=time.time()+timeout
-        while time.time()<end:
-            msg=json.loads(ws.recv())
-            if msg.get("error"): raise RuntimeError(msg["error"].get("message","Erro Deriv"))
-            if msg.get("msg_type"): return msg
-        raise RuntimeError("Tempo limite da Deriv.")
-    except websocket.WebSocketBadStatusException as e:
-        raise RuntimeError(f"Deriv recusou a ligação (HTTP {getattr(e,'status_code','?')}).") from e
-    except (websocket.WebSocketException,OSError) as e:
-        raise RuntimeError(f"Falha de ligação Deriv: {e}") from e
-    finally:
-        if ws:
-            try: ws.close()
-            except Exception: pass
+st.set_page_config(page_title=f"{APP_NAME} | {PRODUCT_NAME}", page_icon="🦁", layout="wide")
+st.markdown("""
+<style>
+.stApp{background:#070d18;color:#edf3fb} section[data-testid="stSidebar"]{background:#0b1728}
+.block-container{max-width:1450px;padding-top:1.1rem}
+.hero{padding:20px;border:1px solid #29415f;border-radius:17px;background:linear-gradient(120deg,#0b1728,#14263d 55%,#0b1728);text-align:center;margin-bottom:16px}
+.hero h1{font-size:clamp(27px,4vw,44px);font-weight:900;color:#fff;margin:0}
+.hero p{color:#9fb6ce;margin:6px 0 0;letter-spacing:1px}
+.panel{background:#0d1b2d;border:1px solid #263b55;border-radius:14px;padding:16px}
+.signal{font-size:32px;font-weight:950;text-align:center;padding:14px;border-radius:11px;background:#101f32;border:1px solid #334a66}
+.buy{color:#22d38b}.sell{color:#ff6878}.wait{color:#ffc857}.muted{color:#9fb3c8;font-size:13px}
+div.stButton>button{min-height:43px;font-weight:800;border-radius:9px}
+</style>""", unsafe_allow_html=True)
 
-@st.cache_data(ttl=900,show_spinner=False)
-def symbols():
-    x=deriv({"active_symbols":"brief","req_id":11}).get("active_symbols")
-    if not isinstance(x,list) or not x: raise RuntimeError("A Deriv não devolveu instrumentos.")
-    return x
 
-def txt(x): return re.sub(r"\s+"," ",str(x or "")).strip()
-def category(x):
-    z=" ".join(txt(x.get(k)) for k in ("market_display_name","market","submarket_display_name","submarket","display_name")).lower()
-    if "forex" in z: return "Forex"
-    if any(k in z for k in ("synthetic","derived","continuous")): return "Índices sintéticos"
-    if any(k in z for k in ("crypto","cryptocurrency")): return "Cripto"
-    if any(k in z for k in ("commodity","metal")): return "Commodities e metais"
-    if any(k in z for k in ("stock","indices","index","equities")): return "Índices e acções"
-    return "Outros"
-def label(x):
-    return f"{txt(x.get('display_name') or x.get('underlying_symbol_name') or x.get('symbol'))} · {txt(x.get('underlying_symbol') or x.get('symbol'))}"
+def deriv_request(payload, timeout=25, retries=2):
+    """Pedido WebSocket isolado, com req_id único, timeout e repetição limitada."""
+    last_error = None
+    for attempt in range(retries + 1):
+        ws = None
+        req_id = int(time.time_ns() % 2_000_000_000)
+        request = {**payload, "req_id": req_id}
+        expected = next((k for k in payload if k not in ("req_id",)), None)
+        try:
+            ws = websocket.create_connection(DERIV_WS, timeout=timeout, enable_multithread=False)
+            ws.send(json.dumps(request))
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                if msg.get("req_id") not in (None, req_id):
+                    continue
+                if msg.get("error"):
+                    err = msg["error"]
+                    raise RuntimeError(f"Deriv: {err.get('code', 'API_ERROR')} — {err.get('message', 'pedido recusado')}")
+                if msg.get("msg_type") == expected or (expected in msg and msg.get("req_id") == req_id):
+                    return msg
+            raise RuntimeError(f"Tempo limite: a Deriv não respondeu a '{expected}'.")
+        except RuntimeError:
+            raise
+        except (websocket.WebSocketException, OSError, ValueError) as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(attempt + 1)
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+    raise RuntimeError(f"Falha de ligação à Deriv: {last_error}")
 
-def candles(symbol,gran,count=1500):
-    msg=deriv({"ticks_history":symbol,"adjust_start_time":1,"count":count,"end":"latest","start":1,"style":"candles","granularity":gran,"req_id":12},timeout=30)
-    rows=msg.get("candles")
-    if not isinstance(rows,list) or len(rows)<100: raise RuntimeError("Velas insuficientes.")
-    d=pd.DataFrame(rows)
-    for c in ("open","high","low","close","epoch"): d[c]=pd.to_numeric(d[c],errors="coerce")
-    d=d.dropna().sort_values("epoch").drop_duplicates("epoch").reset_index(drop=True)
-    d["epoch"]=d.epoch.astype("int64")
-    ok=(d.high>=d[["open","close","low"]].max(axis=1))&(d.low<=d[["open","close","high"]].min(axis=1))&(d.high>=d.low)
-    d=d[ok].reset_index(drop=True)
-    if len(d)<100: raise RuntimeError("Velas OHLC inválidas.")
-    d=d.iloc[:-1].copy().reset_index(drop=True) # última vela pode estar aberta
-    age=time.time()-float(d.epoch.iloc[-1])
-    if age>max(gran*2.5,900): raise RuntimeError("Dados demasiado antigos; análise cancelada.")
-    return d,age
 
-def _gran(d):
-    g=float(d.epoch.diff().median())
-    return min(HTF_K,key=lambda k:abs(k-g))
+@st.cache_data(ttl=600, show_spinner=False)
+def get_active_symbols():
+    data = deriv_request({"active_symbols": "brief"})
+    items = data.get("active_symbols", [])
+    if not isinstance(items, list) or not items:
+        raise RuntimeError("A Deriv não devolveu instrumentos activos.")
+    return items
 
-def _htf(d,gran):
-    """Tendência do timeframe superior (reamostrado das mesmas velas), só com velas HTF já fechadas."""
-    step=gran*HTF_K[gran]
-    g=d.groupby((d.epoch//step*step).values)
-    h=pd.DataFrame({"close":g.close.last()}); h.index.name="start"; h=h.reset_index()
-    c=h.close; e20=c.ewm(span=20,adjust=False).mean(); e50=c.ewm(span=50,adjust=False).mean()
-    h["trend"]=np.where((e20>e50)&(c>e50),1,np.where((e20<e50)&(c<e50),-1,0))
-    h["end"]=(h.start+step).astype("int64")
-    left=pd.DataFrame({"t":(d.epoch+gran).astype("int64")})
-    m=pd.merge_asof(left,h[["end","trend"]],left_on="t",right_on="end",direction="backward")
-    return m.trend.fillna(0).astype(int).values
 
-def indicators(d):
-    """Indicadores técnicos V19: tendência, momentum, volatilidade, candle e fractais."""
-    d=d.copy()
-    c,h,l,o=d.close,d.high,d.low,d.open
+def text_fields(item):
+    keys = ("market", "market_display_name", "submarket", "submarket_display_name", "subgroup",
+            "subgroup_display_name", "display_name", "underlying_symbol_name", "symbol", "underlying_symbol")
+    return " ".join(str(item.get(k, "") or "").replace("_", " ").lower() for k in keys)
 
-    d["ema20"]=c.ewm(span=20,adjust=False).mean()
-    d["ema50"]=c.ewm(span=50,adjust=False).mean()
-    d["ema200"]=c.ewm(span=200,adjust=False).mean()
 
-    delta=c.diff()
-    gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False).mean()
-    loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False).mean()
-    d["rsi"]=(100-100/(1+gain/loss.replace(0,np.nan))).fillna(50)
+def is_synthetic(item):
+    market = str(item.get("market", "") or "").lower()
+    text = text_fields(item)
+    return market in ("synthetic_index", "synthetic_indices") or any(x in text for x in
+        ("synthetic", "derived", "continuous indices", "random index", "volatility index", "jump index", "step index"))
 
-    d["macd"]=c.ewm(span=12,adjust=False).mean()-c.ewm(span=26,adjust=False).mean()
-    d["macds"]=d.macd.ewm(span=9,adjust=False).mean()
-    d["macd_hist"]=d.macd-d.macds
 
-    prev=c.shift(1)
-    tr=pd.concat([h-l,(h-prev).abs(),(l-prev).abs()],axis=1).max(axis=1)
-    d["atr"]=tr.ewm(alpha=1/14,adjust=False).mean()
+def instrument_family(item):
+    text = text_fields(item)
+    if "jump" in text:
+        return "Jump Index"
+    if "step" in text:
+        return "Step Index"
+    if "volatility" in text or "volatility" in str(item.get("submarket", "")).lower():
+        return "Volatility Index"
+    return None
 
-    # Geometria da vela: ajuda a reconhecer rejeição e evitar velas sem corpo.
-    candle_range=(h-l).replace(0,np.nan)
-    d["body_ratio"]=(c-o).abs().div(candle_range).fillna(0)
-    d["upper_wick"]=(h-pd.concat([o,c],axis=1).max(axis=1)).div(candle_range).fillna(0)
-    d["lower_wick"]=(pd.concat([o,c],axis=1).min(axis=1)-l).div(candle_range).fillna(0)
-    d["ema20_slope"]=(d.ema20-d.ema20.shift(5))/d.atr.replace(0,np.nan)
-    d["ema50_slope"]=(d.ema50-d.ema50.shift(5))/d.atr.replace(0,np.nan)
 
-    # Fractais confirmados; as duas últimas velas não podem ser fractais.
-    d["fh"]=(h>h.shift(1))&(h>h.shift(2))&(h>h.shift(-1))&(h>h.shift(-2))
-    d["fl"]=(l<l.shift(1))&(l<l.shift(2))&(l<l.shift(-1))&(l<l.shift(-2))
+def instrument_symbol(item):
+    return item.get("underlying_symbol") or item.get("symbol")
 
-    # ADX / DI para distinguir tendência de mercado lateral.
-    up=h.diff()
-    dn=-l.diff()
-    pdm=pd.Series(np.where((up>dn)&(up>0),up,0.0),index=d.index)
-    mdm=pd.Series(np.where((dn>up)&(dn>0),dn,0.0),index=d.index)
-    atr=d.atr.replace(0,np.nan)
-    d["pdi"]=(100*pdm.ewm(alpha=1/14,adjust=False).mean()/atr).fillna(0)
-    d["mdi"]=(100*mdm.ewm(alpha=1/14,adjust=False).mean()/atr).fillna(0)
-    dx=100*(d.pdi-d.mdi).abs()/(d.pdi+d.mdi).replace(0,np.nan)
-    d["adx"]=dx.ewm(alpha=1/14,adjust=False).mean().fillna(0)
 
-    d["htf"]=_htf(d,_gran(d))
+def instrument_label(item):
+    name = item.get("display_name") or item.get("underlying_symbol_name") or instrument_symbol(item)
+    return f"{name} ({instrument_symbol(item)})"
+
+
+def fetch_candles(symbol, granularity, count=1000):
+    response = deriv_request({"ticks_history": symbol, "adjust_start_time": 1, "count": count,
+                              "end": "latest", "style": "candles", "granularity": granularity}, timeout=30)
+    rows = response.get("candles")
+    if not isinstance(rows, list) or len(rows) < MIN_CANDLES + 1:
+        raise RuntimeError(f"Histórico insuficiente em {granularity}s: {len(rows) if isinstance(rows, list) else 0} velas recebidas.")
+    df = pd.DataFrame(rows)
+    required = ["epoch", "open", "high", "low", "close"]
+    if not all(c in df.columns for c in required):
+        raise RuntimeError("A resposta da Deriv não contém todos os campos OHLC esperados.")
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=required).drop_duplicates("epoch").sort_values("epoch").reset_index(drop=True)
+    valid = ((df.high >= df[["open", "close", "low"]].max(axis=1)) &
+             (df.low <= df[["open", "close", "high"]].min(axis=1)) & (df.high >= df.low))
+    df = df.loc[valid].reset_index(drop=True)
+    # Exclui sempre a vela mais recente, que pode ainda estar em formação.
+    df = df.iloc[:-1].copy().reset_index(drop=True)
+    if len(df) < MIN_CANDLES:
+        raise RuntimeError(f"Depois da validação restaram apenas {len(df)} velas fechadas.")
+    age = max(0, time.time() - (float(df.epoch.iloc[-1]) + granularity))
+    if age > max(granularity * 3, 1200):
+        raise RuntimeError(f"Dados desactualizados: última vela fechada há {int(age)} segundos.")
+    return df, age
+
+
+def add_indicators(df):
+    d = df.copy()
+    c, h, l = d.close, d.high, d.low
+    for n in (20, 50, 200):
+        d[f"ema{n}"] = c.ewm(span=n, adjust=False).mean()
+    delta = c.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    d["rsi"] = (100 - 100 / (1 + rs)).fillna(50)
+    d["macd"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    d["macd_signal"] = d.macd.ewm(span=9, adjust=False).mean()
+    prev = c.shift(1)
+    tr = pd.concat([h-l, (h-prev).abs(), (l-prev).abs()], axis=1).max(axis=1)
+    d["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    up, down = h.diff(), -l.diff()
+    plus = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=d.index)
+    minus = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=d.index)
+    atr_safe = d.atr.replace(0, np.nan)
+    d["plus_di"] = (100 * plus.ewm(alpha=1/14, adjust=False).mean() / atr_safe).fillna(0)
+    d["minus_di"] = (100 * minus.ewm(alpha=1/14, adjust=False).mean() / atr_safe).fillna(0)
+    dx = 100 * (d.plus_di-d.minus_di).abs() / (d.plus_di+d.minus_di).replace(0, np.nan)
+    d["adx"] = dx.ewm(alpha=1/14, adjust=False).mean().fillna(0)
+    # Fractais confirmados: dois candles fechados à direita.
+    d["fractal_high"] = (h > h.shift(1)) & (h > h.shift(2)) & (h > h.shift(-1)) & (h > h.shift(-2))
+    d["fractal_low"] = (l < l.shift(1)) & (l < l.shift(2)) & (l < l.shift(-1)) & (l < l.shift(-2))
     return d
 
 
-def plan(d,rr=None,_cal=True):
-    """Motor V19 Smart Entry: confluência, zona de recuo e activação por rejeição.
-    Mantém a construção estrutural do SL, TP1, TP2 e invalidação da V18.1."""
-    if len(d)<100:
-        raise RuntimeError("Histórico insuficiente para validar a estrutura do gráfico.")
+def market_direction(h4):
+    a, b = h4.iloc[-1], h4.iloc[-6]
+    up = a.ema20 > a.ema50 and a.close > a.ema50 and a.ema50 > a.ema200 and a.ema50 > b.ema50
+    down = a.ema20 < a.ema50 and a.close < a.ema50 and a.ema50 < a.ema200 and a.ema50 < b.ema50
+    if up:
+        return "ALTA", 2, "H4: tendência principal compradora (EMA 20/50/200 e inclinação)."
+    if down:
+        return "BAIXA", -2, "H4: tendência principal vendedora (EMA 20/50/200 e inclinação)."
+    # Tendência direccional mais leve: não bloqueia oportunidades contra a tendência maior.
+    if a.ema20 > a.ema50 and a.close > a.ema20:
+        return "ALTA MODERADA", 1, "H4: preferência compradora, sem alinhamento completo."
+    if a.ema20 < a.ema50 and a.close < a.ema20:
+        return "BAIXA MODERADA", -1, "H4: preferência vendedora, sem alinhamento completo."
+    return "LATERAL / TRANSIÇÃO", 0, "H4: mercado em transição; H1/M15/M5 podem validar uma oportunidade."
 
-    a,b=d.iloc[-1],d.iloc[-2]
-    price=float(a.close)
-    atr=float(a.atr)
-    if not np.isfinite(atr) or atr<=0:
-        raise RuntimeError("ATR inválido.")
 
-    recent=d.iloc[-100:].copy()
-    fhm=recent.fh.copy()
-    flm=recent.fl.copy()
-    fhm.iloc[-2:]=False
-    flm.iloc[-2:]=False
-    lows=recent.low[flm].tail(8)
-    highs=recent.high[fhm].tail(8)
+def market_structure(h1):
+    highs = h1.loc[h1.fractal_high, ["epoch", "high"]].tail(4)
+    lows = h1.loc[h1.fractal_low, ["epoch", "low"]].tail(4)
+    if len(highs) >= 2 and len(lows) >= 2:
+        hh = highs.high.iloc[-1] > highs.high.iloc[-2]
+        hl = lows.low.iloc[-1] > lows.low.iloc[-2]
+        lh = highs.high.iloc[-1] < highs.high.iloc[-2]
+        ll = lows.low.iloc[-1] < lows.low.iloc[-2]
+        if hh and hl:
+            return "ALTA (HH + HL)", 3, "H1: sequência de topos e fundos ascendentes."
+        if lh and ll:
+            return "BAIXA (LH + LL)", -3, "H1: sequência de topos e fundos descendentes."
+    a = h1.iloc[-1]
+    if a.close > a.ema20 > a.ema50:
+        return "ALTA EM FORMAÇÃO", 2, "H1: preço acima das EMA 20/50; estrutura ainda não totalmente confirmada."
+    if a.close < a.ema20 < a.ema50:
+        return "BAIXA EM FORMAÇÃO", -2, "H1: preço abaixo das EMA 20/50; estrutura ainda não totalmente confirmada."
+    return "INDEFINIDA", 0, "H1: estrutura sem sequência clara de topos/fundos."
 
-    supports=[float(x) for x in lows if float(x)<price]
-    resistances=[float(x) for x in highs if float(x)>price]
-    support=max(supports) if supports else None
-    resistance=min(resistances) if resistances else None
 
-    buy=sell=0
-    br=[]
-    sr=[]
+def flow_m15(m15):
+    a, b = m15.iloc[-1], m15.iloc[-2]
+    bullish = a.close > a.ema20 and a.ema20 > a.ema50 and a.macd > a.macd_signal
+    bearish = a.close < a.ema20 and a.ema20 < a.ema50 and a.macd < a.macd_signal
+    # Pullback recuperado/perdido: permite fluxo mesmo sem alinhamento perfeito das médias.
+    bull_pullback = b.close < b.ema20 and a.close > a.ema20 and a.close > a.open
+    bear_pullback = b.close > b.ema20 and a.close < a.ema20 and a.close < a.open
+    if bullish or bull_pullback:
+        return "COMPRADOR", 2, "M15: fluxo comprador" + (" com recuperação da EMA 20." if bull_pullback else " alinhado nas médias e MACD.")
+    if bearish or bear_pullback:
+        return "VENDEDOR", -2, "M15: fluxo vendedor" + (" com perda da EMA 20." if bear_pullback else " alinhado nas médias e MACD.")
+    return "MISTO", 0, "M15: fluxo misto; sem domínio claro."
 
-    # 1) Tendência principal e alinhamento da EMA200.
-    if a.ema20>a.ema50 and price>a.ema20:
-        buy+=2
-        br.append("EMA20/EMA50 alinhadas e preço acima da EMA20")
-    if a.ema20<a.ema50 and price<a.ema20:
-        sell+=2
-        sr.append("EMA20/EMA50 alinhadas e preço abaixo da EMA20")
 
-    if price>a.ema200 and a.ema20>a.ema50:
-        buy+=1
-        br.append("Preço acima da EMA200")
-    elif price<a.ema200 and a.ema20<a.ema50:
-        sell+=1
-        sr.append("Preço abaixo da EMA200")
+def entry_trigger(m5):
+    a, b, c = m5.iloc[-1], m5.iloc[-2], m5.iloc[-3]
+    bull_engulf = a.close > a.open and b.close < b.open and a.close >= b.open and a.open <= b.close
+    bear_engulf = a.close < a.open and b.close > b.open and a.close <= b.open and a.open >= b.close
+    bull_break = a.close > max(b.high, c.high)
+    bear_break = a.close < min(b.low, c.low)
+    bull_reclaim = a.close > a.ema20 and a.close > a.open and b.close <= b.ema20
+    bear_reject = a.close < a.ema20 and a.close < a.open and b.close >= b.ema20
+    buy = bull_engulf or bull_break or bull_reclaim
+    sell = bear_engulf or bear_break or bear_reject
+    if buy and not sell:
+        detail = "M5: gatilho comprador confirmado por " + ("engolfo" if bull_engulf else "quebra de micro-máxima" if bull_break else "recuperação da EMA 20") + "."
+        return 1, detail
+    if sell and not buy:
+        detail = "M5: gatilho vendedor confirmado por " + ("engolfo" if bear_engulf else "quebra de micro-mínima" if bear_break else "rejeição na EMA 20") + "."
+        return -1, detail
+    return 0, "M5: ainda sem gatilho claro de entrada."
 
-    # 2) Momentum MACD: cruzamento/posição e aceleração do histograma.
-    if a.macd>a.macds:
-        buy+=1
-        br.append("MACD acima da linha de sinal")
-    elif a.macd<a.macds:
-        sell+=1
-        sr.append("MACD abaixo da linha de sinal")
 
-    if a.macd_hist>b.macd_hist and a.macd_hist>0:
-        buy+=1
-        br.append("Histograma MACD a ganhar força compradora")
-    elif a.macd_hist<b.macd_hist and a.macd_hist<0:
-        sell+=1
-        sr.append("Histograma MACD a ganhar força vendedora")
-
-    # 3) RSI com direcção, sem premiar zonas extremas.
-    if 50<float(a.rsi)<70 and a.rsi>=b.rsi:
-        buy+=1
-        br.append(f"RSI {a.rsi:.1f} em zona compradora")
-    elif 30<float(a.rsi)<50 and a.rsi<=b.rsi:
-        sell+=1
-        sr.append(f"RSI {a.rsi:.1f} em zona vendedora")
-
-    if a.rsi>=78:
-        buy-=1
-        br.append("Penalização: RSI muito sobrecomprado")
-    if a.rsi<=22:
-        sell-=1
-        sr.append("Penalização: RSI muito sobrevendido")
-
-    # 4) Confirmação de vela e rejeição de preço.
-    bullish=(a.close>a.open and a.close>b.close)
-    bearish=(a.close<a.open and a.close<b.close)
-    bull_rejection=(a.lower_wick>=max(0.35,a.body_ratio*0.9) and a.close>(a.high+a.low)/2)
-    bear_rejection=(a.upper_wick>=max(0.35,a.body_ratio*0.9) and a.close<(a.high+a.low)/2)
-
-    if bullish:
-        buy+=1
-        br.append("Vela fechada compradora")
-    if bearish:
-        sell+=1
-        sr.append("Vela fechada vendedora")
-    if bull_rejection:
-        buy+=1
-        br.append("Rejeição de preços inferiores")
-    if bear_rejection:
-        sell+=1
-        sr.append("Rejeição de preços superiores")
-
-    # 5) Tendência maior, ADX/DI e inclinação das médias.
-    if int(a.htf)==1:
-        buy+=2
-        br.append("Timeframe superior em alta")
-    elif int(a.htf)==-1:
-        sell+=2
-        sr.append("Timeframe superior em baixa")
-
-    if a.adx>=ADX_MIN:
-        if a.pdi>a.mdi:
-            buy+=1
-            br.append(f"ADX {a.adx:.0f}: +DI dominante")
-        elif a.mdi>a.pdi:
-            sell+=1
-            sr.append(f"ADX {a.adx:.0f}: -DI dominante")
-    elif a.adx<14:
-        buy-=1
-        sell-=1
-        br.append("Mercado lateral: pontuação reduzida")
-        sr.append("Mercado lateral: pontuação reduzida")
-
-    if a.ema50_slope>0:
-        buy+=1
-        br.append("EMA50 inclinada para cima")
-    elif a.ema50_slope<0:
-        sell+=1
-        sr.append("EMA50 inclinada para baixo")
-
-    # Confluência com fractais próximos acrescenta contexto, sem forçar entrada.
-    if support is not None and abs(float(a.ema20)-support)<=0.8*atr:
-        buy+=1
-        br.append("Suporte fractal próximo da zona de recuo")
-    if resistance is not None and abs(resistance-float(a.ema20))<=0.8*atr:
-        sell+=1
-        sr.append("Resistência fractal próxima da zona de recuo")
-
-    # Penalizar extensão: não perseguir preço muito afastado da EMA20.
-    extension=abs(price-float(a.ema20))/atr
-    if extension>2.2:
-        if price> a.ema20:
-            buy-=2
-            br.append("Entrada penalizada: preço demasiado estendido")
-        else:
-            sell-=2
-            sr.append("Entrada penalizada: preço demasiado estendido")
-    elif extension>1.6:
-        if price>a.ema20:
-            buy-=1
-            br.append("Entrada penalizada: afastamento da EMA20")
-        else:
-            sell-=1
-            sr.append("Entrada penalizada: afastamento da EMA20")
-
-    # O limiar mantém-se acessível: não se baixa a exigência para fabricar sinais.
-    side="BUY" if buy>=4 and buy-sell>=2 else "SELL" if sell>=4 and sell-buy>=2 else "AGUARDAR"
-
-    out=dict(side=side,ok=False,bt=None,rr_used=None,buy=buy,sell=sell,price=price,atr=atr,
-             rsi=float(a.rsi),ema20=float(a.ema20),ema50=float(a.ema50),ema200=float(a.ema200),
-             macd=float(a.macd),macds=float(a.macds),macd_hist=float(a.macd_hist),
-             adx=float(a.adx),htf=int(a.htf),br=br,sr=sr,lo=None,hi=None,entry=None,
-             sl=None,tp=None,tp1=None,tp2=None,rr=None,rr1=None,rr2=None,obstacle=None,
-             state="Sem operação validada",trigger="—",invalid="—",plan_quality="Sem plano",
-             activation="Não activado",extension=float(extension))
-
-    if side=="AGUARDAR":
-        return out
-
-    if rr is None:
-        rr,out["bt"]=_calibrate(d,(int(d.epoch.iloc[-1]),len(d))) if _cal else (MIN_RR,None)
-    out["rr_used"]=rr
-
-    # Zona de entrada: EMA20 como referência; confluência EMA50/fractal suaviza a zona.
-    ema20=float(a.ema20)
-    ema50=float(a.ema50)
-    if side=="BUY":
-        anchor=min(price,ema20)
-        if abs(ema20-ema50)<=0.35*atr:
-            anchor=0.65*ema20+0.35*ema50
-        if support is not None and abs(anchor-support)<=0.55*atr:
-            anchor=0.80*anchor+0.20*support
+def build_trade_plan(m5, side, rr, max_sl_atr):
+    a = m5.iloc[-1]
+    entry, atr = float(a.close), float(a.atr)
+    if not np.isfinite(atr) or atr <= 0:
+        return None, "ATR inválido; plano não calculado."
+    recent = m5.iloc[-15:]
+    if side == 1:
+        fractals = recent.loc[recent.fractal_low, "low"]
+        swing = float(fractals.iloc[-1]) if len(fractals) else float(recent.low.min())
+        sl = min(swing - 0.15 * atr, entry - 0.65 * atr)
+        risk = entry - sl
+        tp1 = entry + rr * risk
+        tp2 = entry + max(rr + 1.0, 2.5) * risk
     else:
-        anchor=max(price,ema20)
-        if abs(ema20-ema50)<=0.35*atr:
-            anchor=0.65*ema20+0.35*ema50
-        if resistance is not None and abs(resistance-anchor)<=0.55*atr:
-            anchor=0.80*anchor+0.20*resistance
+        fractals = recent.loc[recent.fractal_high, "high"]
+        swing = float(fractals.iloc[-1]) if len(fractals) else float(recent.high.max())
+        sl = max(swing + 0.15 * atr, entry + 0.65 * atr)
+        risk = sl - entry
+        tp1 = entry - rr * risk
+        tp2 = entry - max(rr + 1.0, 2.5) * risk
+    if not (risk > 0 and 0.55 * atr <= risk <= max_sl_atr * atr):
+        return None, f"Plano rejeitado: distância do stop ({risk/atr:.2f} ATR) fora dos limites."
+    return {"entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2, "rr": rr, "risk_atr": risk/atr}, "Plano técnico calculado com base no M5; confirmar spread e preço no MT5."
 
-    if side=="BUY":
-        anchor=min(anchor,price)
+
+def analyse_four_timeframes(symbol, rr, max_sl_atr):
+    frames, ages = {}, {}
+    for tf, seconds in (("H4", 14400), ("H1", 3600), ("M15", 900), ("M5", 300)):
+        raw, age = fetch_candles(symbol, seconds, 1000 if tf in ("H4", "H1") else 700)
+        frames[tf], ages[tf] = add_indicators(raw), age
+    direction, h4_score, h4_note = market_direction(frames["H4"])
+    structure, h1_score, h1_note = market_structure(frames["H1"])
+    flow, m15_score, m15_note = flow_m15(frames["M15"])
+    trigger, m5_note = entry_trigger(frames["M5"])
+    # H4 é contexto, não bloqueio. Estrutura H1 e fluxo M15 têm maior peso.
+    score_buy = max(h4_score, 0) + max(h1_score, 0) + max(m15_score, 0) + (2 if trigger == 1 else 0)
+    score_sell = max(-h4_score, 0) + max(-h1_score, 0) + max(-m15_score, 0) + (2 if trigger == -1 else 0)
+    # Uma reversão é permitida quando H1 + M15 + gatilho M5 concordam, mesmo contra H4.
+    buy_valid = trigger == 1 and h1_score >= 2 and m15_score >= 2 and score_buy >= 6 and score_buy - score_sell >= 2
+    sell_valid = trigger == -1 and h1_score <= -2 and m15_score <= -2 and score_sell >= 6 and score_sell - score_buy >= 2
+    if buy_valid:
+        side = "BUY"
+        plan, plan_note = build_trade_plan(frames["M5"], 1, rr, max_sl_atr)
+    elif sell_valid:
+        side = "SELL"
+        plan, plan_note = build_trade_plan(frames["M5"], -1, rr, max_sl_atr)
     else:
-        anchor=max(anchor,price)
-
-    half=max(0.12*atr,abs(price)*0.00002)
-    lo,hi=anchor-half,anchor+half
-
-    # A partir daqui, SL/TP conservam a construção estrutural da V18.1.
-    if side=="BUY":
-        near=[float(x) for x in lows if float(x)<lo]
-        swinglo=max(near) if near else float(recent.low.tail(20).min())
-        sl=min(swinglo-.25*atr,lo-.8*atr)
-        entry=(lo+hi)/2
-        sl=max(sl,entry-MAX_RISK_ATR*atr)
-        risk=entry-sl
-        hv=sorted(float(x) for x in highs)
-        tp1=entry+rr*risk
-        obstacle=next((x for x in hv if entry<x<tp1),None)
-        if obstacle is not None and (obstacle-entry)>=risk:
-            tp1=obstacle-.1*atr
-            obstacle=None
-        tp2=next((x for x in hv if x>tp1+.2*atr),None)
-        rr1=(tp1-entry)/risk if risk>0 else None
-        rr2=(tp2-entry)/risk if tp2 is not None and risk>0 else None
-        invalid=f"Fecho abaixo de {sl:.5f} ou quebra do fundo estrutural."
-        valid=sl<lo<hi<tp1
-        # Activação apenas com toque da zona e fecho comprador/rejeição.
-        recent_touch=d.iloc[-3:]
-        activated=bool(((recent_touch.low<=hi)&(recent_touch.close>entry)&
-                        (recent_touch.close>recent_touch.open)).any())
-        trigger=(f"Zona {lo:.5f}–{hi:.5f}: esperar toque e fecho comprador acima de {entry:.5f}."
-                 if not activated else "Zona tocada e rejeição compradora confirmada; validar execução no MT5.")
-    else:
-        near=[float(x) for x in highs if float(x)>hi]
-        swinghi=min(near) if near else float(recent.high.tail(20).max())
-        sl=max(swinghi+.25*atr,hi+.8*atr)
-        entry=(lo+hi)/2
-        sl=min(sl,entry+MAX_RISK_ATR*atr)
-        risk=sl-entry
-        lv=sorted((float(x) for x in lows),reverse=True)
-        tp1=entry-rr*risk
-        obstacle=next((x for x in lv if tp1<x<entry),None)
-        if obstacle is not None and (entry-obstacle)>=risk:
-            tp1=obstacle+.1*atr
-            obstacle=None
-        tp2=next((x for x in lv if x<tp1-.2*atr),None)
-        rr1=(entry-tp1)/risk if risk>0 else None
-        rr2=(entry-tp2)/risk if tp2 is not None and risk>0 else None
-        invalid=f"Fecho acima de {sl:.5f} ou quebra do topo estrutural."
-        valid=tp1<lo<hi<sl
-        recent_touch=d.iloc[-3:]
-        activated=bool(((recent_touch.high>=lo)&(recent_touch.close<entry)&
-                        (recent_touch.close<recent_touch.open)).any())
-        trigger=(f"Zona {lo:.5f}–{hi:.5f}: esperar toque e fecho vendedor abaixo de {entry:.5f}."
-                 if not activated else "Zona tocada e rejeição vendedora confirmada; validar execução no MT5.")
-
-    if min(abs(price-lo),abs(price-hi))>1.25*atr:
-        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,rr1=rr1,
-                   rr2=rr2,obstacle=obstacle,state="CENÁRIO EXPIRADO — não entrar; actualizar análise",
-                   trigger="Preço afastado da zona planeada. Esperar nova configuração.",
-                   invalid=invalid,plan_quality="Expirado",activation="Expirado")
-        return out
-
-    if not valid or not np.isfinite([entry,sl,tp1,rr1]).all() or risk<=0:
-        out.update(lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,rr=rr1,
-                   rr1=rr1,rr2=rr2,obstacle=obstacle,state="Direcção identificada; plano sem níveis válidos",
-                   trigger=trigger,invalid=invalid,plan_quality="Rever níveis",
-                   activation="Rever níveis")
-        return out
-
-    quality="Plano com obstáculo intermédio" if obstacle is not None else "Plano técnico disponível"
-    state=("ZONA ACTIVADA — confirmação presente" if activated else
-           "ZONA PENDENTE — aguardar activação")
-    activation="Activado por toque e rejeição" if activated else "Pendente: falta toque e fecho de confirmação"
-    out.update(ok=True,lo=lo,hi=hi,entry=entry,sl=sl,tp=tp1,tp1=tp1,tp2=tp2,
-               rr=rr1,rr1=rr1,rr2=rr2,obstacle=obstacle,state=state,trigger=trigger,
-               invalid=invalid,plan_quality=quality,activation=activation)
-    return out
+        side, plan, plan_note = "AGUARDAR", None, "Sem gatilho M5 alinhado com estrutura H1 e fluxo M15."
+    if side != "AGUARDAR" and plan is None:
+        side = "AGUARDAR"
+    notes = [h4_note, h1_note, m15_note, m5_note]
+    return {"side": side, "plan": plan, "plan_note": plan_note, "direction": direction,
+            "structure": structure, "flow": flow, "h4_score": h4_score, "h1_score": h1_score,
+            "m15_score": m15_score, "buy_score": score_buy, "sell_score": score_sell,
+            "notes": notes, "frames": frames, "ages": ages, "rr": rr,
+            "analysed_at": datetime.now(timezone.utc)}
 
 
-def _bt(d,rr,start):
-    """Teste interno: repete o motor vela a vela, só com dados disponíveis em cada momento.
-    Ordem limite na zona; SL primeiro se SL e TP na mesma vela; custo fixo por operação."""
-    H,L,C=d.high.values,d.low.values,d.close.values; n=len(d); R=[]; i=start
-    while i<n-2:
-        try: p=plan(d.iloc[:i+1],rr,False)
-        except RuntimeError: i+=1; continue
-        if not p["ok"]: i+=1; continue
-        buy=p["side"]=="BUY"; e,sl,tp=p["entry"],p["sl"],p["tp1"]; risk=abs(e-sl)
-        fill=next((j for j in range(i+1,min(i+1+MAX_WAIT,n))
-                    if ((L[j]<=e and C[j]>d.open.values[j] and C[j]>C[j-1]) if buy
-                        else (H[j]>=e and C[j]<d.open.values[j] and C[j]<C[j-1]))),None)
-        if fill is None: i+=1; continue
-        r=None; end=min(fill+MAX_HOLD,n); k=fill
-        for k in range(fill,end):
-            if (L[k]<=sl if buy else H[k]>=sl): r=-1.0; break
-            if k>fill and (H[k]>=tp if buy else L[k]<=tp): r=abs(tp-e)/risk; break
-        if r is None:
-            k=end-1; r=((C[k]-e) if buy else (e-C[k]))/risk
-        R.append(r-COST_R); i=k+1
-    if not R: return dict(n=0,wr=0.0,exp=0.0)
-    a=np.array(R); return dict(n=int(len(a)),wr=float((a>0).mean()*100),exp=float(a.mean()))
-
-@st.cache_data(ttl=1800,show_spinner=False)
-def _calibrate(_d,key):
-    """Compara RR numa janela histórica posterior, sem usar o futuro de cada sinal."""
-    base=max(150,60*HTF_K[_gran(_d)])
-    validation_start=max(base,int(len(_d)*0.65))
-    if len(_d)<validation_start+60:
-        return MIN_RR,None
-    results={r:_bt(_d,r,validation_start) for r in RR_GRID}
-    valid=[r for r in RR_GRID if results[r]["n"]>=MIN_TRADES]
-    chosen=max(valid,key=lambda r:results[r]["exp"]) if valid else MIN_RR
-    return chosen,dict(results[chosen])
+def init_db():
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, asset TEXT NOT NULL,
+            symbol TEXT NOT NULL, direction TEXT NOT NULL, entry REAL, sl REAL, tp1 REAL, tp2 REAL,
+            outcome TEXT NOT NULL, notes TEXT DEFAULT '')""")
 
 
-def comment_image(img,meta,p,model):
-    key=os.getenv("OPENROUTER_API_KEY","").strip()
-    if not key: return "Comentário visual indisponível: falta OPENROUTER_API_KEY."
-    im=ImageOps.exif_transpose(img).convert("RGB"); im.thumbnail((1300,1300))
-    b=BytesIO(); im.save(b,"JPEG",quality=82)
-    prompt=(f"Comenta em português, até 4 frases, apenas o que vês no screenshot. Plataforma {meta['platform']}, activo Deriv {meta['display']}, timeframe {meta['tf']}. "
-            f"Não alteres o sinal nem os níveis calculados a partir de OHLC. Não inventes dados.")
-    payload={"model":model,"temperature":.1,"max_tokens":300,"messages":[{"role":"user","content":[{"type":"text","text":prompt},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,"+base64.b64encode(b.getvalue()).decode()}}]}]}
-    try:
-        r=requests.post(OR_URL,headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","HTTP-Referer":"https://doncullertrade47.onrender.com","X-Title":APP},json=payload,timeout=(20,90))
-        r.raise_for_status(); c=r.json()["choices"][0]["message"]["content"]
-        return " ".join(x.get("text","") for x in c if isinstance(x,dict)) if isinstance(c,list) else str(c)
-    except Exception: return "Comentário visual indisponível; os níveis técnicos não foram alterados."
+def save_trade(asset, symbol, side, plan, outcome, notes):
+    with sqlite3.connect(DB_PATH) as con:
+        con.execute("INSERT INTO trades(created_at,asset,symbol,direction,entry,sl,tp1,tp2,outcome,notes) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (datetime.now().astimezone().isoformat(timespec="seconds"), asset, symbol, side,
+                     plan["entry"], plan["sl"], plan["tp1"], plan["tp2"], outcome, notes))
 
-def f(x): return "—" if x is None else f"{x:.5f}".rstrip("0").rstrip(".")
 
-st.markdown(f'<div class="hero"><h1 class="brand">🦁 DonCullerTrade47</h1><div class="tagline">IA Trading Chart Analyzer</div><div class="small ai-accent">{VERSION} · ANÁLISE TÉCNICA</div></div>',unsafe_allow_html=True)
-try:
+def load_trades():
+    with sqlite3.connect(DB_PATH) as con:
+        return pd.read_sql_query("SELECT created_at AS 'Data/Hora', asset AS 'Activo', symbol AS 'Símbolo', direction AS 'Direcção', entry AS 'Entrada', sl AS 'Stop Loss', tp1 AS 'TP1', tp2 AS 'TP2', outcome AS 'Resultado', notes AS 'Notas' FROM trades ORDER BY id DESC", con)
+
+
+def fmt_price(v):
+    if v is None or not np.isfinite(v):
+        return "—"
+    v = float(v)
+    return f"{v:,.2f}" if abs(v) >= 1000 else (f"{v:.4f}".rstrip("0").rstrip("."))
+
+
+def draw_chart(m5, plan):
+    d = m5.tail(180).copy()
+    x = pd.to_datetime(d.epoch, unit="s", utc=True)
+    fig = go.Figure(go.Candlestick(x=x, open=d.open, high=d.high, low=d.low, close=d.close, name="M5",
+                                   increasing_line_color="#22d38b", decreasing_line_color="#ff6878"))
+    for col, color in (("ema20", "#e8b84a"), ("ema50", "#58a6ff"), ("ema200", "#b48cff")):
+        fig.add_scatter(x=x, y=d[col], name=col.upper(), line=dict(color=color, width=1.2))
+    if plan:
+        for key, label, color in (("entry", "Entrada", "#edf3fb"), ("sl", "SL", "#ff6878"),
+                                  ("tp1", "TP1", "#22d38b"), ("tp2", "TP2", "#e8b84a")):
+            fig.add_hline(y=plan[key], line_dash="dot", line_color=color, annotation_text=label)
+    fig.update_layout(template="plotly_dark", height=490, margin=dict(l=0, r=0, t=10, b=0),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#0c1626", xaxis_rangeslider_visible=False,
+                      legend_orientation="h")
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def main():
+    st.markdown(f'<div class="hero"><h1>🦁 {APP_NAME}</h1><p>{PRODUCT_NAME} · {VERSION} · ÍNDICES SINTÉTICOS</p></div>', unsafe_allow_html=True)
+    st.caption("Análise multi-timeframe: H4 Direcção → H1 Estrutura → M15 Fluxo → M5 Entrada. Apenas análise; não envia ordens ao MT5.")
+    init_db()
     with st.sidebar:
-        st.subheader("Configuração")
-        if st.button("🔄 Actualizar instrumentos"): symbols.clear()
-        rows=symbols(); groups={}
-        for x in rows: groups.setdefault(category(x),[]).append(x)
-        order=["Índices sintéticos","Forex","Cripto","Commodities e metais","Índices e acções","Outros"]
-        cats=[x for x in order if groups.get(x)]
-        cat=st.selectbox("Mercado",cats)
-        opts=sorted(groups[cat],key=label)
-        chosen=st.selectbox("Instrumento",[label(x) for x in opts])
-        item=next(x for x in opts if label(x)==chosen)
-        platform=st.selectbox("Plataforma do gráfico",["Deriv MT5","MT5 de outro broker","cTrader","TradingView","Outra"])
-        tf=st.selectbox("Timeframe",list(TF),index=1)
-        model=st.text_input("Modelo OpenRouter",MODEL)
-        st.caption("A lista inclui todos os instrumentos devolvidos pela Deriv; não inventa pares ou símbolos indisponíveis.")
-except Exception as e:
-    st.error(f"Não foi possível obter os instrumentos Deriv: {e}"); st.stop()
-
-st.subheader("Gráfico para análise")
-upload=st.file_uploader("Carrega o screenshot do gráfico",type=["png","jpg","jpeg","webp"],key="v17_upload")
-img=None
-if upload:
-    try:
-        img=Image.open(upload); img.load()
-        with st.expander("Pré-visualizar screenshot",expanded=False): st.image(img,caption="Imagem recebida",use_container_width=True)
-    except (UnidentifiedImageError,OSError): st.error("Imagem inválida.")
-st.warning("O activo e timeframe escolhidos têm de corresponder exactamente ao screenshot. Activos de outro broker podem ter preços diferentes.")
-run=st.button("🦁 ANALISAR GRÁFICO",use_container_width=True)
-if run:
-    if img is None: st.warning("Carrega primeiro o screenshot.")
-    else:
+        st.header("Mercado")
+        if st.button("↻ Actualizar instrumentos", use_container_width=True):
+            get_active_symbols.clear()
         try:
-            sym=item.get("underlying_symbol") or item.get("symbol")
-            with st.spinner("A obter velas fechadas, a calibrar e a validar os níveis (alguns segundos)..."):
-                d,age=candles(sym,TF[tf]); d=indicators(d); p=plan(d)
-                meta={"platform":platform,"display":chosen,"tf":tf}
-                visual=comment_image(img,meta,p,model.strip())
-                st.session_state["v17"]={"p":p,"age":age,"epoch":int(d.epoch.iloc[-1]),"sym":sym,"meta":meta,"visual":visual}
-        except Exception as e:
-            st.session_state.pop("v17",None); st.error(str(e))
+            all_items = get_active_symbols()
+        except Exception as exc:
+            st.error(str(exc))
+            st.info("Confirma a Internet e tenta novamente.")
+            st.stop()
+        instruments = [x for x in all_items if is_synthetic(x) and instrument_family(x) and instrument_symbol(x)]
+        # Remove duplicados por símbolo e ordena por família/nome.
+        unique = {instrument_symbol(x): x for x in instruments}
+        instruments = sorted(unique.values(), key=lambda x: (instrument_family(x), instrument_label(x).lower()))
+        if not instruments:
+            st.error("Não foram encontrados índices sintéticos reconhecidos na resposta da Deriv.")
+            with st.expander("Diagnóstico dos metadados recebidos"):
+                st.json(all_items[:8])
+            st.stop()
+        families = list(dict.fromkeys(instrument_family(x) for x in instruments))
+        family = st.selectbox("Família", families)
+        choices = [x for x in instruments if instrument_family(x) == family]
+        selected = st.selectbox("Activo", choices, format_func=instrument_label)
+        symbol = instrument_symbol(selected)
+        st.divider()
+        rr = st.selectbox("Risco/retorno TP1", [1.5, 2.0, 2.5], index=1, format_func=lambda x: f"1:{x:.1f}")
+        max_sl_atr = st.selectbox("Stop máximo", [2.0, 2.5, 3.0], index=2, format_func=lambda x: f"{x:.1f} ATR")
+        st.caption("Timeframes fixos: H4 / H1 / M15 / M5")
+    c1, c2 = st.columns([1, 3])
+    with c1:
+        run = st.button("🦁 ANALISAR MERCADO", type="primary", use_container_width=True)
+    with c2:
+        st.caption(f"Instrumento seleccionado: {instrument_label(selected)}")
+    if run:
+        try:
+            with st.spinner("A analisar H4, H1, M15 e M5 com velas fechadas..."):
+                st.session_state.analysis = {**analyse_four_timeframes(symbol, rr, max_sl_atr),
+                                            "symbol": symbol, "asset": instrument_label(selected)}
+        except Exception as exc:
+            st.session_state.pop("analysis", None)
+            st.error(f"Análise não concluída: {exc}")
+    result = st.session_state.get("analysis")
+    if result and result["symbol"] != symbol:
+        result = None
+    if result:
+        p = result["plan"]
+        side = result["side"]
+        css = {"BUY": "buy", "SELL": "sell", "AGUARDAR": "wait"}[side]
+        st.markdown(f'<div class="signal {css}">{side}</div>', unsafe_allow_html=True)
+        st.caption(f"{result['asset']} · analisado em {result['analysed_at']:%d/%m/%Y %H:%M:%S UTC}")
+        st.subheader("Leitura profissional do mercado")
+        cols = st.columns(4)
+        for col, tf, title, value in zip(cols, ("H4", "H1", "M15", "M5"),
+                                         ("DIRECÇÃO", "ESTRUTURA", "FLUXO", "ENTRADA"),
+                                         (result["direction"], result["structure"], result["flow"], "GATILHO CONFIRMADO" if side != "AGUARDAR" else "SEM GATILHO")):
+            col.metric(f"{tf} · {title}", value)
+        st.subheader("Plano de operação")
+        if p:
+            cols = st.columns(5)
+            for col, label, value in zip(cols, ("Entrada M5", "Stop Loss", "Take Profit 1", "Take Profit 2", "Risco (ATR)"),
+                                         (fmt_price(p["entry"]), fmt_price(p["sl"]), fmt_price(p["tp1"]), fmt_price(p["tp2"]), f"{p['risk_atr']:.2f}")):
+                col.metric(label, value)
+            st.info(result["plan_note"])
+        else:
+            st.warning(result["plan_note"])
+        with st.expander("Confirmações e diagnóstico por timeframe", expanded=True):
+            for note in result["notes"]:
+                st.write("• " + note)
+            st.write(f"Pontuação de confluência — BUY: {result['buy_score']} | SELL: {result['sell_score']}. Não representa probabilidade de vitória.")
+            st.write("Idade das últimas velas fechadas: " + " · ".join(f"{tf}: {int(age)}s" for tf, age in result["ages"].items()))
+        draw_chart(result["frames"]["M5"], p)
+        if p:
+            st.subheader("Registar operação executada no MT5")
+            with st.form("trade_result", clear_on_submit=True):
+                outcome = st.selectbox("Resultado", ["WIN", "LOSS", "CANCELADA"])
+                notes = st.text_input("Notas (opcional)")
+                save = st.form_submit_button("Guardar no diário")
+                if save:
+                    save_trade(result["asset"], symbol, side, p, outcome, notes)
+                    st.success("Operação guardada na base de dados local.")
+        else:
+            st.caption("O diário só permite registar uma operação quando existe BUY/SELL e plano válido.")
+    st.divider()
+    st.subheader("Diário de operações")
+    try:
+        log = load_trades()
+        if log.empty:
+            st.info("Ainda não existem operações registadas.")
+        else:
+            completed = log[log.Resultado.isin(["WIN", "LOSS"])]
+            wins = int((completed.Resultado == "WIN").sum())
+            losses = int((completed.Resultado == "LOSS").sum())
+            cancelled = int((log.Resultado == "CANCELADA").sum())
+            cols = st.columns(4)
+            cols[0].metric("WIN", wins)
+            cols[1].metric("LOSS", losses)
+            cols[2].metric("CANCELADAS", cancelled)
+            cols[3].metric("Taxa de acerto", f"{wins/len(completed):.1%}" if len(completed) else "—")
+            st.dataframe(log, use_container_width=True, hide_index=True)
+            st.download_button("⬇️ Exportar diário CSV", log.to_csv(index=False).encode("utf-8-sig"),
+                               "DonCuller-Trader47_diario.csv", "text/csv")
+    except Exception as exc:
+        st.error(f"Não foi possível carregar o diário: {exc}")
+    st.caption("A pontuação mede confluência técnica, não taxa de vitória. A base SQLite guarda os registos no disco disponível ao serviço; no Render, configura um Persistent Disk para manter os dados após reinícios/deploys.")
 
-result=st.session_state.get("v17")
-if result:
-    p=result["p"]
-    final_class={"BUY":"final-buy","SELL":"final-sell","AGUARDAR":"final-wait"}[p["side"]]
-    buy_line=f'<div class="signal-row"><span class="signal-buy">▲ BUY</span><span class="signal-buy">{p["buy"]} pontos</span></div>'
-    sell_line=f'<div class="signal-row"><span class="signal-sell">▼ SELL</span><span class="signal-sell">{p["sell"]} pontos</span></div>'
-    wait_line='<div class="signal-row"><span class="signal-wait">Ⅱ AGUARDAR</span><span class="signal-wait">Sem direcção validada</span></div>'
-    if p["entry"] is None:
-        levels='<div class="plan-status">SEM ENTRADA OPERACIONAL</div><p>Não existem níveis válidos para apresentar neste momento.</p>'
-    else:
-        entry_status=("EXPIRADO — não entrar" if p["plan_quality"]=="Expirado" else ("ACTIVADO — confirmação presente" if "ACTIVADO" in p["state"] else ("PENDENTE — aguardar activação" if "PENDENTE" in p["state"] else p["plan_quality"])))
-        levels=f'''<div class="plan-status">{escape(entry_status)}</div>
-        <div class="level"><b>Entrada de referência</b><span class="entry-value">{f(p['entry'])}</span></div>
-        <div class="level"><b>Stop Loss (SL)</b><span class="sl-value">{f(p['sl'])}</span></div>
-        <div class="level"><b>Take Profit 1 (TP1)</b><span class="tp-value">{f(p['tp1'])}</span></div>'''
-        if p["tp2"] is not None: levels+=f'<div class="level"><b>Take Profit 2 (TP2)</b><span class="tp-value">{f(p["tp2"])}</span></div>'
-        else: levels+='<div class="level"><b>Take Profit 2 (TP2)</b><span>Não projectado</span></div>'
-        levels+=f'<div class="zone">ZONA DE ENTRADA<br>{f(p["lo"])} – {f(p["hi"])}</div>'
-    left,right=st.columns(2,gap="medium")
-    with left:
-        st.markdown(f'''<div class="result-card"><div class="card-title">RESULTADO DAS ANÁLISES</div>
-        {buy_line}{sell_line}{wait_line}
-        <div class="final-signal">DECISÃO FINAL<br><span class="{final_class}">{p["side"]}</span></div>
-        <p class="small" style="text-align:center;margin-top:12px">Força técnica: BUY {p["buy"]} · SELL {p["sell"]} — pontuação, não probabilidade.</p>
-        </div>''',unsafe_allow_html=True)
-    with right:
-        st.markdown(f'''<div class="result-card"><div class="card-title">ENTRADA · STOP LOSS · TAKE PROFIT</div>
-        {levels}</div>''',unsafe_allow_html=True)
-    with st.expander("Detalhes técnicos da análise",expanded=False):
-        st.write(f"**Activo:** {result['meta']['display']} · **Timeframe:** {result['meta']['tf']} · **Fonte:** Deriv OHLC ({result['sym']})")
-        st.write(f"**Último fecho confirmado:** {f(p['price'])}")
-        st.write(f"**RSI:** {p['rsi']:.1f} | **EMA20:** {f(p['ema20'])} | **EMA50:** {f(p['ema50'])}")
-        st.write(f"**MACD:** {f(p['macd'])} | **Sinal:** {f(p['macds'])} | **ATR:** {f(p['atr'])}")
-        st.write(f"**EMA200:** {f(p['ema200'])} | **Histograma MACD:** {f(p['macd_hist'])}")
-        st.write(f"**ADX:** {p['adx']:.1f} | **Tendência TF superior:** {({1:'alta',-1:'baixa',0:'neutra'})[p['htf']]}")
-        st.write(f"**Activação:** {p['activation']} | **Extensão EMA20:** {p['extension']:.2f} ATR")
-        st.write("**Evidências BUY:** "+("; ".join(p["br"]) or "Sem confirmação."))
-        st.write("**Evidências SELL:** "+("; ".join(p["sr"]) or "Sem confirmação."))
-        st.write("**Condição de activação:** "+p["trigger"])
-        st.write("**Invalidação:** "+p["invalid"])
-        if p["bt"]: st.write(f"**Backtest interno na janela de validação (RR {p['rr_used']:.2f}):** {p['bt']['n']} operações · win rate {p['bt']['wr']:.0f}% · expectativa {p['bt']['exp']:+.2f} R. Passado não garante futuro.")
-        if p["obstacle"] is not None: st.warning(f"Obstáculo estrutural antes do TP1: {f(p['obstacle'])}. Pode travar ou inverter o movimento.")
-        else: st.write("**Obstáculo estrutural antes do TP1:** tratado no TP1 ou não detectado nos fractais recentes.")
-        st.markdown("**Comentário visual**")
-        st.write(result["visual"])
-        st.caption(f"Última vela fechada: {datetime.fromtimestamp(result['epoch'],timezone.utc):%Y-%m-%d %H:%M UTC} · idade {int(result['age'])} s.")
-else:
-    st.info("Depois de escolher o activo e o timeframe na barra lateral e carregar o screenshot, toca em ANALISAR GRÁFICO.")
 
-st.divider()
-st.markdown('<div class="small">DonCullerTrade47 separa direcção do sinal e qualidade do plano. A direcção exige confirmação do timeframe superior, ADX/DI e inclinação da EMA50. O SL usa o swing mais próximo (máx. 3 ATR); o TP1 usa o RR que melhor resultou no histórico deste activo/timeframe e fica antes do primeiro obstáculo estrutural; TP2 depende de fractal estrutural válido. Não guarda histórico. A lista é dinâmica, mas limitada aos instrumentos que a Deriv disponibiliza nesta API. Nenhum método garante que o mercado alcance o alvo. Testar primeiro em Demo.</div>',unsafe_allow_html=True)
+if __name__ == "__main__":
+    main()
